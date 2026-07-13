@@ -15,6 +15,8 @@ enum roba_axis_action { ROBA_AXIS_WAIT = 0, ROBA_AXIS_OUTPUT = 1 };
 struct roba_axis_lock_config {
     int32_t x_ratio_num, x_ratio_den;
     int32_t y_ratio_num, y_ratio_den;
+    int32_t vertical_sector_deg;
+    int32_t angle_offset_deg;
     int32_t require_events;
     int32_t immediate_threshold;
     int32_t lock_ms;
@@ -51,6 +53,69 @@ static inline int32_t roba_add_sat(int32_t a, int32_t b) {
     return sum > INT32_MAX ? INT32_MAX : sum < INT32_MIN ? INT32_MIN : (int32_t)sum;
 }
 
+static inline int64_t roba_abs64(int64_t value) {
+    return value < 0 ? -value : value;
+}
+
+/* Bhaskara I sine approximation in 0.5-degree units, scaled by 10000.
+ * The maximum error is small enough for integer-degree snap boundaries and
+ * avoids an FPU/libm dependency in the input hot path. */
+static inline int32_t roba_sin_half_deg(int32_t angle_x2) {
+    int32_t normalized = angle_x2 % 720;
+    if (normalized < 0) normalized += 720;
+
+    int32_t sign = 1;
+    if (normalized > 360) {
+        normalized = 720 - normalized;
+        sign = -1;
+    }
+
+    int64_t product = (int64_t)normalized * (360 - normalized);
+    int64_t denominator = 162000 - product;
+    int32_t value = denominator == 0
+        ? 0
+        : (int32_t)((4 * product * 10000 + denominator / 2) / denominator);
+    return sign * value;
+}
+
+static inline enum roba_axis_direction roba_axis_choose_sector(
+    const struct roba_axis_lock_state *state,
+    const struct roba_axis_lock_config *config) {
+    /* Positive offset rotates the vertical center toward negative X (left).
+     * Rotate the retained physical vector into that snap frame. */
+    int64_t horizontal = state->pending_x;
+    int64_t vertical = state->pending_y;
+    if (config->angle_offset_deg != 0) {
+        int32_t offset_x2 = (config->angle_offset_deg % 360) * 2;
+        int32_t sin_offset = roba_sin_half_deg(offset_x2);
+        int32_t cos_offset = roba_sin_half_deg(180 - offset_x2);
+        horizontal =
+            ((int64_t)state->pending_x * cos_offset +
+             (int64_t)state->pending_y * sin_offset) / 10000;
+        vertical =
+            (-(int64_t)state->pending_x * sin_offset +
+             (int64_t)state->pending_y * cos_offset) / 10000;
+    }
+
+    /* Each vertical direction receives vertical_sector_deg. The remaining
+     * angle is split equally between the two horizontal directions. The
+     * horizontal half-width in 0.5-degree units is 180 - vertical width. */
+    int32_t boundary_x2 = 180 - config->vertical_sector_deg;
+    int32_t sin_boundary = roba_sin_half_deg(boundary_x2);
+    int32_t cos_boundary = roba_sin_half_deg(180 - boundary_x2);
+    bool choose_y = roba_abs64(vertical) * cos_boundary >=
+                    roba_abs64(horizontal) * sin_boundary;
+
+    /* Never select an empty output component on an exact sector boundary. */
+    if (choose_y && state->pending_y == 0 && state->pending_x != 0) {
+        return ROBA_AXIS_X;
+    }
+    if (!choose_y && state->pending_x == 0 && state->pending_y != 0) {
+        return ROBA_AXIS_Y;
+    }
+    return choose_y ? ROBA_AXIS_Y : ROBA_AXIS_X;
+}
+
 static inline void roba_axis_lock_reset(struct roba_axis_lock_state *state) {
     state->direction = ROBA_AXIS_NONE;
     state->pending_x = state->pending_y = 0;
@@ -72,6 +137,11 @@ static inline bool roba_axis_lock_active(const struct roba_axis_lock_state *stat
 static inline enum roba_axis_direction roba_axis_choose(
     const struct roba_axis_lock_state *state,
     const struct roba_axis_lock_config *config) {
+    if (config->vertical_sector_deg > 0 &&
+        config->vertical_sector_deg < 180) {
+        return roba_axis_choose_sector(state, config);
+    }
+
     int64_t ax = state->abs_x, ay = state->abs_y;
     if (ay * config->y_ratio_den > ax * config->y_ratio_num) return ROBA_AXIS_Y;
     if (ay * config->x_ratio_den < ax * config->x_ratio_num) return ROBA_AXIS_X;

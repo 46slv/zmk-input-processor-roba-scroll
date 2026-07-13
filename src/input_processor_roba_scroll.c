@@ -874,10 +874,6 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
     enum roba_axis_direction event_axis = event->code == INPUT_REL_HWHEEL
         ? ROBA_AXIS_X
         : ROBA_AXIS_Y;
-    if ((event_axis == ROBA_AXIS_X && cfg->invert_x) ||
-        (event_axis == ROBA_AXIS_Y && cfg->invert_y)) {
-        event->value = event->value == INT32_MIN ? INT32_MAX : -event->value;
-    }
     struct roba_axis_lock_config axis_cfg = cfg->axis_lock;
     if (unlock_active(cfg)) axis_cfg.mode = 1;
     bool free_mode = axis_cfg.mode == 1;
@@ -907,6 +903,10 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         ? INPUT_REL_HWHEEL
         : INPUT_REL_WHEEL;
     event->value = result.value;
+    if ((result.direction == ROBA_AXIS_X && cfg->invert_x) ||
+        (result.direction == ROBA_AXIS_Y && cfg->invert_y)) {
+        event->value = event->value == INT32_MIN ? INT32_MAX : -event->value;
+    }
     return true;
 }
 
@@ -1225,6 +1225,9 @@ static struct zmk_input_processor_driver_api scroll_inertia_driver_api = {
             .x_ratio_den = DT_INST_PROP_BY_IDX(n, snap_x_ratio, 1),           \
             .y_ratio_num = DT_INST_PROP_BY_IDX(n, snap_y_ratio, 0),           \
             .y_ratio_den = DT_INST_PROP_BY_IDX(n, snap_y_ratio, 1),           \
+            .vertical_sector_deg =                                           \
+                DT_INST_PROP(n, snap_vertical_sector_deg),                    \
+            .angle_offset_deg = DT_INST_PROP(n, snap_angle_offset_deg),       \
             .require_events = DT_INST_PROP(n, snap_events),                   \
             .immediate_threshold = DT_INST_PROP(n, snap_immediate),           \
             .lock_ms = DT_INST_PROP(n, snap_lock_ms),                         \

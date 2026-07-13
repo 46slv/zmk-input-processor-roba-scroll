@@ -25,6 +25,14 @@ properties:
     type: array
     required: true
     description: "Y selection ratio numerator and denominator."
+  snap-vertical-sector-deg:
+    type: int
+    default: 0
+    description: "Degrees assigned to each vertical direction (1..179); horizontal directions receive 180 minus this value. Zero keeps legacy ratio selection."
+  snap-angle-offset-deg:
+    type: int
+    default: 0
+    description: "Rotate the vertical snap center by signed degrees in physical input coordinates; positive rotates toward negative X (left)."
   snap-events:
     type: int
     default: 2
