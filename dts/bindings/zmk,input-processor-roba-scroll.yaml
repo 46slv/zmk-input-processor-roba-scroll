@@ -154,6 +154,14 @@ properties:
     type: int
     default: 1000
     description: "Shared active and coast output-scale denominator."
+  active-low-speed-threshold:
+    type: int
+    default: 0
+    description: "Raw active-event magnitude below which low-speed boost tapers in; 0 disables it."
+  active-low-speed-boost:
+    type: int
+    default: 0
+    description: "Maximum extra active-only scale in permille; clamped to 1000."
   axis:
     type: int
     default: 0

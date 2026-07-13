@@ -559,6 +559,42 @@ static void test_scale_active_with_remainder(void) {
               scale_active_with_remainder(-15, &remainder, &cfg), -1);
     ASSERT_EQ("negative remainder clears", remainder, 0);
 
+    cfg.active_low_speed_threshold = 20;
+    cfg.active_low_speed_boost = 250;
+    remainder = 0;
+    ASSERT_EQ("boosted smallest active waits",
+              scale_active_with_remainder(1, &remainder, &cfg), 0);
+    ASSERT_EQ("boosted smallest contribution", remainder, 4948);
+    for (int i = 0; i < 11; i++) {
+        scale_active_with_remainder(1, &remainder, &cfg);
+    }
+    ASSERT_EQ("boosted smallest flushes sooner",
+              scale_active_with_remainder(1, &remainder, &cfg), 1);
+    ASSERT_EQ("boost leaves medium threshold unchanged",
+              scale_active_with_remainder(20, &remainder, &cfg), 1);
+
+    remainder = 0;
+    ASSERT_EQ("threshold uses baseline scale",
+              scale_active_with_remainder(20, &remainder, &cfg), 1);
+    ASSERT_EQ("threshold baseline remainder", remainder, 20000);
+    remainder = 0;
+    ASSERT_EQ("above threshold uses baseline scale",
+              scale_active_with_remainder(21, &remainder, &cfg), 1);
+    ASSERT_EQ("above threshold baseline remainder", remainder, 24000);
+
+    remainder = 0;
+    for (int i = 0; i < 12; i++) {
+        scale_active_with_remainder(-1, &remainder, &cfg);
+    }
+    ASSERT_EQ("negative boost is symmetric",
+              scale_active_with_remainder(-1, &remainder, &cfg), -1);
+
+    cfg.active_low_speed_boost = 0;
+    remainder = 0;
+    ASSERT_EQ("disabled boost keeps baseline",
+              scale_active_with_remainder(14, &remainder, &cfg), 0);
+    ASSERT_EQ("disabled boost baseline remainder", remainder, 56);
+
     cfg.scale = INT32_MAX;
     cfg.scale_div = 1;
     remainder = 0;
