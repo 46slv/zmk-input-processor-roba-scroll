@@ -15,7 +15,8 @@ the release transition does not introduce a separate scaler step.
 - Automatic dominant-axis selection with configurable ratios and hysteresis
 - Retained low-speed and short-flick input during axis selection
 - Shared active/coast scaling with independent X/Y fractional remainders
-- Optional active-only low-speed boost that tapers out before medium speed
+- Optional active-only low-speed gain or distance-neutral eager quantization
+- Direction-aware active remainders for immediate slow reversals
 - Inertial coast with EMA velocity, flick gates, decay, friction, and limits
 - Horizontal, vertical, automatic snap, and explicit free-2D operation
 - Per-axis inversion plus optional modifier-based swap and unlock
@@ -67,7 +68,8 @@ sent through the central HID endpoint.
         scale = <4>;
         scale-div = <60>;
         active-low-speed-threshold = <20>;
-        active-low-speed-boost = <250>;
+        active-low-speed-boost = <0>;
+        active-low-speed-eager = <500>;
         tick = <8>;
         gain = <500>;
         blend = <500>;
@@ -104,9 +106,16 @@ delta and tapers linearly to zero, leaving velocity tracking, inertia arming,
 medium/high active input, and coast output unchanged. A value of `250` means
 up to 25 percent additional active scale. Both properties default to zero.
 
-The example above is the hardware-tested roBa preset. Sensor CPI, polling
-rate, host smooth-scrolling support, and desired feel can require different
-values. All supported properties and defaults are documented in
+`active-low-speed-eager` advances the first low-speed whole unit without
+increasing continuous scroll distance. A value of `500` uses nearest-unit
+quantization below the threshold: the early unit is retained as negative
+remainder and repaid by later same-direction input. Reversing direction clears
+only the old axis remainder, so a slow reversal does not pause while cancelling
+fractional movement from the previous direction. It defaults to zero.
+
+The example above is the current roBa low-speed trial preset. Sensor CPI,
+polling rate, host smooth-scrolling support, and desired feel can require
+different values. All supported properties and defaults are documented in
 [`dts/bindings/zmk,input-processor-roba-scroll.yaml`](dts/bindings/zmk,input-processor-roba-scroll.yaml).
 
 ## Axis Modes
@@ -129,14 +138,15 @@ make -C tests clean test
 make -C tests clean
 ```
 
-The suite contains 142 fixed-point inertia/scaling checks plus axis-lock tests
+The suite contains 162 fixed-point inertia/scaling checks plus axis-lock tests
 for retained input, immediate selection, switching, idle reset, and free mode.
 
 ## Hardware Status
 
-The initial preset is verified on a roBa split keyboard with a PMW3610 sensor
-at an 8 ms scroll tick. Active vertical/horizontal scrolling, small flicks,
-axis snap, direction mapping, and inertial coast were accepted on hardware.
+The base `4/60` preset is verified on a roBa split keyboard with a PMW3610
+sensor at an 8 ms scroll tick. Active vertical/horizontal scrolling, small
+flicks, axis snap, direction mapping, and inertial coast were accepted on
+hardware. The eager low-speed quantizer remains a hardware trial.
 
 ## Attribution
 

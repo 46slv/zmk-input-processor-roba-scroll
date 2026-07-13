@@ -162,6 +162,10 @@ properties:
     type: int
     default: 0
     description: "Maximum extra active-only scale in permille; clamped to 1000."
+  active-low-speed-eager:
+    type: int
+    default: 0
+    description: "Low-speed quantization phase advance in permille; clamped to 500 and distance-neutral over continuous motion."
   axis:
     type: int
     default: 0

@@ -149,6 +149,8 @@ struct scroll_inertia_data {
      * separately per HID wheel axis so small deltas are delayed, not lost. */
     int64_t active_remainder_x;
     int64_t active_remainder_y;
+    int32_t active_direction_x;
+    int32_t active_direction_y;
 
     /* --- TRACKING fields --- */
 
@@ -336,6 +338,13 @@ static void clear_coasting_fields(struct scroll_inertia_data *data) {
     data->accum_y = 0;
     data->suppress_count = 0;
     data->cross_axis_accumulated = 0;
+}
+
+static void clear_active_output_fields(struct scroll_inertia_data *data) {
+    data->active_remainder_x = 0;
+    data->active_remainder_y = 0;
+    data->active_direction_x = 0;
+    data->active_direction_y = 0;
 }
 
 static void to_idle(struct scroll_inertia_data *data) {
@@ -875,8 +884,7 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
     if (free_mode != data->axis_free_active) {
         to_idle(data);
         roba_axis_lock_reset(&data->axis_lock);
-        data->active_remainder_x = 0;
-        data->active_remainder_y = 0;
+        clear_active_output_fields(data);
         data->axis_free_active = free_mode;
     }
     struct roba_axis_lock_result result = roba_axis_lock_feed(
@@ -892,8 +900,7 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         /* A new selected axis is a new gesture. Cancel a previous coast and
          * clear the old axis velocity before feeding the retained delta. */
         to_idle(data);
-        data->active_remainder_x = 0;
-        data->active_remainder_y = 0;
+        clear_active_output_fields(data);
     }
 
     event->code = result.direction == ROBA_AXIS_X
@@ -910,7 +917,10 @@ static int32_t scale_active_event(struct scroll_inertia_data *data,
     int64_t *remainder = code == INPUT_REL_HWHEEL
         ? &data->active_remainder_x
         : &data->active_remainder_y;
-    return scale_active_with_remainder(value, remainder, cfg);
+    int32_t *direction = code == INPUT_REL_HWHEEL
+        ? &data->active_direction_x
+        : &data->active_direction_y;
+    return scale_active_with_remainder(value, remainder, direction, cfg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1160,8 +1170,7 @@ static int scroll_inertia_init(const struct device *dev) {
     data->state = SS_IDLE;
     roba_axis_lock_reset(&data->axis_lock);
     data->axis_free_active = false;
-    data->active_remainder_x = 0;
-    data->active_remainder_y = 0;
+    clear_active_output_fields(data);
     k_work_init_delayable(&data->stop_detect_work, stop_detect_handler);
     k_work_init_delayable(&data->inertia_tick_work, inertia_tick_handler);
     return 0;
@@ -1192,6 +1201,8 @@ static struct zmk_input_processor_driver_api scroll_inertia_driver_api = {
             DT_INST_PROP(n, active_low_speed_threshold),                      \
         .active_low_speed_boost =                                             \
             DT_INST_PROP(n, active_low_speed_boost),                          \
+        .active_low_speed_eager =                                             \
+            DT_INST_PROP(n, active_low_speed_eager),                          \
         .limit_fp   = DT_INST_PROP(n, limit) * FP_SCALE,                      \
         .span_ms    = DT_INST_PROP(n, span),                                  \
         .tick_ms    = DT_INST_PROP(n, tick),                                   \
@@ -1263,16 +1274,14 @@ DT_INST_FOREACH_STATUS_OKAY(SCROLL_INERTIA_INST)
         to_idle(&scroll_inertia_data_##n);                                    \
         roba_axis_lock_reset(&scroll_inertia_data_##n.axis_lock);             \
         scroll_inertia_data_##n.axis_free_active = false;                     \
-        scroll_inertia_data_##n.active_remainder_x = 0;                       \
-        scroll_inertia_data_##n.active_remainder_y = 0;                       \
+        clear_active_output_fields(&scroll_inertia_data_##n);                 \
     }
 
 #define ROBA_SCROLL_RESET_ALL(n)                                              \
     to_idle(&scroll_inertia_data_##n);                                        \
     roba_axis_lock_reset(&scroll_inertia_data_##n.axis_lock);                 \
     scroll_inertia_data_##n.axis_free_active = false;                         \
-    scroll_inertia_data_##n.active_remainder_x = 0;                           \
-    scroll_inertia_data_##n.active_remainder_y = 0;
+    clear_active_output_fields(&scroll_inertia_data_##n);
 
 static int scroll_inertia_layer_cb(const zmk_event_t *eh) {
     const struct zmk_layer_state_changed *ev = as_zmk_layer_state_changed(eh);
