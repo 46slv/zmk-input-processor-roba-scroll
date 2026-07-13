@@ -50,6 +50,7 @@ struct scroll_inertia_config {
     int32_t scale_div;
     int32_t active_low_speed_threshold;
     int32_t active_low_speed_boost;
+    int32_t active_low_speed_eager;
     int32_t limit_fp;
     int32_t span_ms;
     int32_t tick_ms;
@@ -151,10 +152,23 @@ static inline int32_t safe_tick_ms(int32_t v)   { return v > 0 ? v : 1; }
 /* Scale an active integer event while retaining the fractional numerator.
  * This is the active-path counterpart of accumulate_and_emit used by coast. */
 static inline int32_t scale_active_with_remainder(
-    int32_t value, int64_t *remainder,
+    int32_t value, int64_t *remainder, int32_t *direction,
     const struct scroll_inertia_config *cfg) {
     int32_t divisor = safe_scale_div(cfg->scale_div);
     int64_t product = (int64_t)value * cfg->scale;
+    int32_t input_direction = value > 0 ? 1 : value < 0 ? -1 : 0;
+
+    /* Fractional movement from the previous direction must not delay a
+     * deliberate reversal. Keep borrowed eager output for same-direction
+     * motion, but discard it when the physical input direction changes. */
+    if (input_direction != 0) {
+        if (*direction != 0 && input_direction != *direction) {
+            *remainder = 0;
+        }
+        *direction = input_direction;
+    }
+
+    int64_t accumulator_divisor = divisor;
 
     /* Boost only small active deltas. The extra scale tapers linearly to
      * zero at the threshold, so medium/high input and coast stay unchanged.
@@ -176,19 +190,7 @@ static inline int32_t scale_active_with_remainder(
             product *= factor_permille;
         }
 
-        int64_t boosted_divisor = (int64_t)divisor * 1000;
-        if (product > 0 && *remainder > INT64_MAX - product) {
-            *remainder = INT64_MAX;
-        } else if (product < 0 && *remainder < INT64_MIN - product) {
-            *remainder = INT64_MIN;
-        } else {
-            *remainder += product;
-        }
-        int64_t output = *remainder / boosted_divisor;
-        *remainder -= output * boosted_divisor;
-        if (output > INT32_MAX) return INT32_MAX;
-        if (output < INT32_MIN) return INT32_MIN;
-        return (int32_t)output;
+        accumulator_divisor = (int64_t)divisor * 1000;
     }
     if (product > 0 && *remainder > INT64_MAX - product) {
         *remainder = INT64_MAX;
@@ -197,8 +199,19 @@ static inline int32_t scale_active_with_remainder(
     } else {
         *remainder += product;
     }
-    int64_t output = *remainder / divisor;
-    *remainder -= output * divisor;
+    int64_t divided_remainder = *remainder;
+    int32_t eager = cfg->active_low_speed_eager;
+    if (input_direction != 0 && magnitude < threshold && eager > 0) {
+        /* Advance the quantization phase without increasing long-term
+         * distance. Any early whole unit is borrowed from the retained
+         * remainder and repaid by later same-direction input. */
+        if (eager > 500) eager = 500;
+        int64_t advance = accumulator_divisor * eager / 1000;
+        divided_remainder += input_direction > 0 ? advance : -advance;
+    }
+
+    int64_t output = divided_remainder / accumulator_divisor;
+    *remainder -= output * accumulator_divisor;
     if (output > INT32_MAX) return INT32_MAX;
     if (output < INT32_MIN) return INT32_MIN;
     return (int32_t)output;

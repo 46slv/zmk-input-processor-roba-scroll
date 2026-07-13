@@ -547,59 +547,91 @@ static void test_scale_active_with_remainder(void) {
     cfg.scale = 4;
     cfg.scale_div = 60;
     int64_t remainder = 0;
+    int32_t direction = 0;
 
     ASSERT_EQ("small active waits",
-              scale_active_with_remainder(14, &remainder, &cfg), 0);
+              scale_active_with_remainder(14, &remainder, &direction, &cfg), 0);
     ASSERT_EQ("small active remainder", remainder, 56);
     ASSERT_EQ("next active flushes",
-              scale_active_with_remainder(1, &remainder, &cfg), 1);
+              scale_active_with_remainder(1, &remainder, &direction, &cfg), 1);
     ASSERT_EQ("active remainder clears", remainder, 0);
 
     ASSERT_EQ("negative active flushes",
-              scale_active_with_remainder(-15, &remainder, &cfg), -1);
+              scale_active_with_remainder(-15, &remainder, &direction, &cfg), -1);
     ASSERT_EQ("negative remainder clears", remainder, 0);
 
     cfg.active_low_speed_threshold = 20;
     cfg.active_low_speed_boost = 250;
     remainder = 0;
+    direction = 0;
     ASSERT_EQ("boosted smallest active waits",
-              scale_active_with_remainder(1, &remainder, &cfg), 0);
+              scale_active_with_remainder(1, &remainder, &direction, &cfg), 0);
     ASSERT_EQ("boosted smallest contribution", remainder, 4948);
     for (int i = 0; i < 11; i++) {
-        scale_active_with_remainder(1, &remainder, &cfg);
+        scale_active_with_remainder(1, &remainder, &direction, &cfg);
     }
     ASSERT_EQ("boosted smallest flushes sooner",
-              scale_active_with_remainder(1, &remainder, &cfg), 1);
+              scale_active_with_remainder(1, &remainder, &direction, &cfg), 1);
     ASSERT_EQ("boost leaves medium threshold unchanged",
-              scale_active_with_remainder(20, &remainder, &cfg), 1);
+              scale_active_with_remainder(20, &remainder, &direction, &cfg), 1);
 
     remainder = 0;
+    direction = 0;
     ASSERT_EQ("threshold uses baseline scale",
-              scale_active_with_remainder(20, &remainder, &cfg), 1);
+              scale_active_with_remainder(20, &remainder, &direction, &cfg), 1);
     ASSERT_EQ("threshold baseline remainder", remainder, 20000);
     remainder = 0;
+    direction = 0;
     ASSERT_EQ("above threshold uses baseline scale",
-              scale_active_with_remainder(21, &remainder, &cfg), 1);
+              scale_active_with_remainder(21, &remainder, &direction, &cfg), 1);
     ASSERT_EQ("above threshold baseline remainder", remainder, 24000);
 
     remainder = 0;
+    direction = 0;
     for (int i = 0; i < 12; i++) {
-        scale_active_with_remainder(-1, &remainder, &cfg);
+        scale_active_with_remainder(-1, &remainder, &direction, &cfg);
     }
     ASSERT_EQ("negative boost is symmetric",
-              scale_active_with_remainder(-1, &remainder, &cfg), -1);
+              scale_active_with_remainder(-1, &remainder, &direction, &cfg), -1);
 
     cfg.active_low_speed_boost = 0;
     remainder = 0;
+    direction = 0;
     ASSERT_EQ("disabled boost keeps baseline",
-              scale_active_with_remainder(14, &remainder, &cfg), 0);
+              scale_active_with_remainder(14, &remainder, &direction, &cfg), 0);
     ASSERT_EQ("disabled boost baseline remainder", remainder, 56);
+
+    cfg.active_low_speed_eager = 500;
+    remainder = 0;
+    direction = 0;
+    for (int i = 0; i < 7; i++) {
+        ASSERT_EQ("eager smallest waits before midpoint",
+                  scale_active_with_remainder(1, &remainder, &direction, &cfg), 0);
+    }
+    ASSERT_EQ("eager smallest emits at midpoint",
+              scale_active_with_remainder(1, &remainder, &direction, &cfg), 1);
+    ASSERT_EQ("eager output is borrowed", remainder, -28);
+    for (int i = 0; i < 7; i++) {
+        ASSERT_EQ("eager debt repays without extra output",
+                  scale_active_with_remainder(1, &remainder, &direction, &cfg), 0);
+    }
+    ASSERT_EQ("eager keeps baseline continuous distance", remainder, 0);
+
+    remainder = 56;
+    direction = 1;
+    ASSERT_EQ("reverse clears old-direction remainder",
+              scale_active_with_remainder(-1, &remainder, &direction, &cfg), 0);
+    ASSERT_EQ("reverse starts its own remainder", remainder, -4);
+    ASSERT_EQ("reverse direction is retained", direction, -1);
+
+    cfg.active_low_speed_eager = 0;
 
     cfg.scale = INT32_MAX;
     cfg.scale_div = 1;
     remainder = 0;
+    direction = 0;
     ASSERT_EQ("active output clamps",
-              scale_active_with_remainder(INT32_MAX, &remainder, &cfg),
+              scale_active_with_remainder(INT32_MAX, &remainder, &direction, &cfg),
               INT32_MAX);
 }
 
