@@ -1,0 +1,143 @@
+# zmk-input-processor-roba-scroll
+
+A ZMK input processor that combines retained automatic axis selection,
+active scroll scaling, velocity tracking, and inertial coasting in one state
+machine.
+
+It was developed for the roBa trackball keyboard, but the processor is not
+tied to a specific sensor or shield. Initial movement is buffered while an
+axis is selected, then flushed on the chosen wheel axis instead of being lost.
+The same scale and state are used for active movement and direct-HID coast, so
+the release transition does not introduce a separate scaler step.
+
+## Features
+
+- Automatic dominant-axis selection with configurable ratios and hysteresis
+- Retained low-speed and short-flick input during axis selection
+- Shared active/coast scaling with independent X/Y fractional remainders
+- Inertial coast with EMA velocity, flick gates, decay, friction, and limits
+- Horizontal, vertical, automatic snap, and explicit free-2D operation
+- Per-axis inversion plus optional modifier-based swap and unlock
+- State reset when the configured layer turns off or the HID endpoint changes
+
+## Installation
+
+Add the module to `config/west.yml`:
+
+```yaml
+manifest:
+  remotes:
+    - name: 46slv
+      url-base: https://github.com/46slv
+  projects:
+    - name: zmk-input-processor-roba-scroll
+      remote: 46slv
+      revision: main
+  self:
+    path: config
+```
+
+Run `west update` after changing the manifest.
+
+## Configuration
+
+Define the processor in a central-side overlay. On split keyboards, keep this
+node and its input listener off peripheral builds because coast reports are
+sent through the central HID endpoint.
+
+```dts
+/ {
+    scroll: scroll {
+        compatible = "zmk,input-processor-roba-scroll";
+        #input-processor-cells = <0>;
+
+        axis-mode = <0>;
+        snap-x-ratio = <5 8>;
+        snap-y-ratio = <1 1>;
+        snap-events = <2>;
+        snap-immediate = <200>;
+        snap-lock-ms = <175>;
+        snap-lock-events = <8>;
+        snap-idle-ms = <175>;
+        snap-switch = <1>;
+
+        axis = <0>;
+        layer = <11>;
+        scale = <4>;
+        scale-div = <60>;
+        tick = <8>;
+        gain = <500>;
+        blend = <500>;
+        start = <12>;
+        move = <20>;
+        min-events = <4>;
+        friction = <14>;
+        stop = <3>;
+
+        invert-y;
+    };
+};
+```
+
+Place it directly after an XY-to-wheel mapper:
+
+```dts
+scroller {
+    layers = <11>;
+    input-processors =
+        <&zip_xy_to_scroll_mapper>,
+        <&scroll>;
+    process-next;
+};
+```
+
+`scale` and `scale-div` apply to both active and coast output. Do not add a
+second scroll scaler after this processor. Keep pointer acceleration out of
+the scroll chain unless its effect on flick detection is intentional.
+
+The example above is the hardware-tested roBa preset. Sensor CPI, polling
+rate, host smooth-scrolling support, and desired feel can require different
+values. All supported properties and defaults are documented in
+[`dts/bindings/zmk,input-processor-roba-scroll.yaml`](dts/bindings/zmk,input-processor-roba-scroll.yaml).
+
+## Axis Modes
+
+- `axis-mode = <0>`: automatically select and lock X or Y.
+- `axis-mode = <1>`: pass both axes for free 2D scrolling.
+- `axis = <0>`: track inertia on both possible axes; use this with auto snap.
+- `axis = <1>` / `<2>`: constrain inertia to Y / X for dedicated layers.
+
+The selector retains signed X/Y movement while undecided. Once it selects an
+axis, all buffered movement on that axis is emitted. Cross-axis movement is
+also retained during the lock window and emitted if an axis switch succeeds.
+
+## Tests
+
+The host tests require a C11 compiler and Make:
+
+```sh
+make -C tests clean test
+make -C tests clean
+```
+
+The suite contains 131 fixed-point inertia/scaling checks plus axis-lock tests
+for retained input, immediate selection, switching, idle reset, and free mode.
+
+## Hardware Status
+
+The initial preset is verified on a roBa split keyboard with a PMW3610 sensor
+at an 8 ms scroll tick. Active vertical/horizontal scrolling, small flicks,
+axis snap, direction mapping, and inertial coast were accepted on hardware.
+
+## Attribution
+
+The inertia state machine and fixed-point math are derived from
+[`mjmjm0101/zmk-input-processor-scroll-inertia`](https://github.com/mjmjm0101/zmk-input-processor-scroll-inertia)
+at commit `f7dadef`, licensed under MIT. Axis-selection behavior was informed
+by [`kot149/zmk-scroll-snap`](https://github.com/kot149/zmk-scroll-snap) at
+commit `dd21a0f`, also licensed under MIT. This module adds retained selection,
+shared active/coast scaling, coordinated resets, and one integrated state.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
