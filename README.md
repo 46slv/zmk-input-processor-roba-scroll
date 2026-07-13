@@ -15,6 +15,7 @@ the release transition does not introduce a separate scaler step.
 - Automatic dominant-axis selection with configurable ratios and hysteresis
 - Retained low-speed and short-flick input during axis selection
 - Shared active/coast scaling with independent X/Y fractional remainders
+- Optional active-only low-speed boost that tapers out before medium speed
 - Inertial coast with EMA velocity, flick gates, decay, friction, and limits
 - Horizontal, vertical, automatic snap, and explicit free-2D operation
 - Per-axis inversion plus optional modifier-based swap and unlock
@@ -65,6 +66,8 @@ sent through the central HID endpoint.
         layer = <11>;
         scale = <4>;
         scale-div = <60>;
+        active-low-speed-threshold = <20>;
+        active-low-speed-boost = <250>;
         tick = <8>;
         gain = <500>;
         blend = <500>;
@@ -95,6 +98,12 @@ scroller {
 second scroll scaler after this processor. Keep pointer acceleration out of
 the scroll chain unless its effect on flick detection is intentional.
 
+`active-low-speed-threshold` and `active-low-speed-boost` affect only active
+events below the threshold. The boost is strongest at the smallest nonzero
+delta and tapers linearly to zero, leaving velocity tracking, inertia arming,
+medium/high active input, and coast output unchanged. A value of `250` means
+up to 25 percent additional active scale. Both properties default to zero.
+
 The example above is the hardware-tested roBa preset. Sensor CPI, polling
 rate, host smooth-scrolling support, and desired feel can require different
 values. All supported properties and defaults are documented in
@@ -120,7 +129,7 @@ make -C tests clean test
 make -C tests clean
 ```
 
-The suite contains 131 fixed-point inertia/scaling checks plus axis-lock tests
+The suite contains 142 fixed-point inertia/scaling checks plus axis-lock tests
 for retained input, immediate selection, switching, idle reset, and free mode.
 
 ## Hardware Status

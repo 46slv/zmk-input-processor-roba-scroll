@@ -1188,6 +1188,10 @@ static struct zmk_input_processor_driver_api scroll_inertia_driver_api = {
         .stop_fp    = DT_INST_PROP(n, stop) * FP_SCALE,                       \
         .scale      = DT_INST_PROP(n, scale),                                 \
         .scale_div  = DT_INST_PROP(n, scale_div),                             \
+        .active_low_speed_threshold =                                         \
+            DT_INST_PROP(n, active_low_speed_threshold),                      \
+        .active_low_speed_boost =                                             \
+            DT_INST_PROP(n, active_low_speed_boost),                          \
         .limit_fp   = DT_INST_PROP(n, limit) * FP_SCALE,                      \
         .span_ms    = DT_INST_PROP(n, span),                                  \
         .tick_ms    = DT_INST_PROP(n, tick),                                   \

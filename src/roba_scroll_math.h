@@ -48,6 +48,8 @@ struct scroll_inertia_config {
 
     int32_t scale;
     int32_t scale_div;
+    int32_t active_low_speed_threshold;
+    int32_t active_low_speed_boost;
     int32_t limit_fp;
     int32_t span_ms;
     int32_t tick_ms;
@@ -153,6 +155,41 @@ static inline int32_t scale_active_with_remainder(
     const struct scroll_inertia_config *cfg) {
     int32_t divisor = safe_scale_div(cfg->scale_div);
     int64_t product = (int64_t)value * cfg->scale;
+
+    /* Boost only small active deltas. The extra scale tapers linearly to
+     * zero at the threshold, so medium/high input and coast stay unchanged.
+     * A disabled boost preserves the original arithmetic exactly. */
+    int32_t threshold = cfg->active_low_speed_threshold;
+    int32_t boost = cfg->active_low_speed_boost;
+    int32_t magnitude = abs32(value);
+    if (threshold > 0 && boost > 0) {
+        if (boost > 1000) boost = 1000;
+        int32_t extra_permille = magnitude < threshold
+            ? (int64_t)boost * (threshold - magnitude) / threshold
+            : 0;
+        int32_t factor_permille = 1000 + extra_permille;
+        if (product > 0 && product > INT64_MAX / factor_permille) {
+            product = INT64_MAX;
+        } else if (product < 0 && product < INT64_MIN / factor_permille) {
+            product = INT64_MIN;
+        } else {
+            product *= factor_permille;
+        }
+
+        int64_t boosted_divisor = (int64_t)divisor * 1000;
+        if (product > 0 && *remainder > INT64_MAX - product) {
+            *remainder = INT64_MAX;
+        } else if (product < 0 && *remainder < INT64_MIN - product) {
+            *remainder = INT64_MIN;
+        } else {
+            *remainder += product;
+        }
+        int64_t output = *remainder / boosted_divisor;
+        *remainder -= output * boosted_divisor;
+        if (output > INT32_MAX) return INT32_MAX;
+        if (output < INT32_MIN) return INT32_MIN;
+        return (int32_t)output;
+    }
     if (product > 0 && *remainder > INT64_MAX - product) {
         *remainder = INT64_MAX;
     } else if (product < 0 && *remainder < INT64_MIN - product) {
