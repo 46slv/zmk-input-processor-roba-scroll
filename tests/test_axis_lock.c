@@ -3,8 +3,55 @@
 #include "../src/roba_axis_lock.h"
 
 static const struct roba_axis_lock_config cfg = {
-    5, 8, 1, 1, 2, 200, 175, 8, 175, 1, 0
+    .x_ratio_num = 5,
+    .x_ratio_den = 8,
+    .y_ratio_num = 1,
+    .y_ratio_den = 1,
+    .require_events = 2,
+    .immediate_threshold = 200,
+    .lock_ms = 175,
+    .lock_events = 8,
+    .idle_reset_ms = 175,
+    .switch_threshold = 1,
+    .mode = 0,
 };
+
+static const struct roba_axis_lock_config angular_cfg = {
+    .x_ratio_num = 5,
+    .x_ratio_den = 8,
+    .y_ratio_num = 1,
+    .y_ratio_den = 1,
+    .vertical_sector_deg = 120,
+    .require_events = 2,
+    .immediate_threshold = 200,
+    .lock_ms = 175,
+    .lock_events = 8,
+    .idle_reset_ms = 175,
+    .switch_threshold = 1,
+    .mode = 0,
+};
+
+static const struct roba_axis_lock_config offset_cfg = {
+    .x_ratio_num = 5,
+    .x_ratio_den = 8,
+    .y_ratio_num = 1,
+    .y_ratio_den = 1,
+    .vertical_sector_deg = 120,
+    .angle_offset_deg = 30,
+    .require_events = 2,
+    .immediate_threshold = 200,
+    .lock_ms = 175,
+    .lock_events = 8,
+    .idle_reset_ms = 175,
+    .switch_threshold = 1,
+    .mode = 0,
+};
+
+static enum roba_axis_direction choose_vector(
+    const struct roba_axis_lock_config *config, int32_t x, int32_t y) {
+    struct roba_axis_lock_state s = {.pending_x = x, .pending_y = y};
+    return roba_axis_choose(&s, config);
+}
 
 static void initial_x_is_flushed(void) {
     struct roba_axis_lock_state s = {0};
@@ -70,6 +117,30 @@ static void free_mode_passes_input(void) {
     assert(r.action == ROBA_AXIS_OUTPUT && r.value == -9);
 }
 
+static void angular_sectors_set_vertical_and_horizontal_widths(void) {
+    assert(roba_sin_half_deg(60) == 5000);
+    assert(roba_sin_half_deg(120) > 8640);
+    assert((int64_t)60 * roba_sin_half_deg(120) >=
+           (int64_t)100 * roba_sin_half_deg(60));
+    assert(choose_vector(&angular_cfg, 100, 50) == ROBA_AXIS_X);
+    assert(choose_vector(&angular_cfg, 100, 60) == ROBA_AXIS_Y);
+    assert(choose_vector(&angular_cfg, -100, -50) == ROBA_AXIS_X);
+    assert(choose_vector(&angular_cfg, -100, -60) == ROBA_AXIS_Y);
+    assert(choose_vector(&angular_cfg, 0, 100) == ROBA_AXIS_Y);
+}
+
+static void positive_offset_rotates_vertical_center_left(void) {
+    assert(choose_vector(&offset_cfg, -50, 87) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, 50, -87) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, 87, 50) == ROBA_AXIS_X);
+    assert(choose_vector(&offset_cfg, -87, -50) == ROBA_AXIS_X);
+}
+
+static void angular_boundary_never_selects_an_empty_component(void) {
+    assert(choose_vector(&offset_cfg, -100, 0) == ROBA_AXIS_X);
+    assert(choose_vector(&offset_cfg, 0, 100) == ROBA_AXIS_Y);
+}
+
 int main(void) {
     initial_x_is_flushed();
     initial_y_is_flushed();
@@ -78,6 +149,9 @@ int main(void) {
     idle_resets_sampling();
     switch_threshold_retains_until_met();
     free_mode_passes_input();
+    angular_sectors_set_vertical_and_horizontal_widths();
+    positive_offset_rotates_vertical_center_left();
+    angular_boundary_never_selects_an_empty_component();
     puts("axis-lock tests passed");
     return 0;
 }

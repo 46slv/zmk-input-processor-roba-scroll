@@ -13,6 +13,7 @@ the release transition does not introduce a separate scaler step.
 ## Features
 
 - Automatic dominant-axis selection with configurable ratios and hysteresis
+- Optional angular snap sectors with a rotatable physical-input center
 - Retained low-speed and short-flick input during axis selection
 - Shared active/coast scaling with independent X/Y fractional remainders
 - Optional active-only low-speed gain or distance-neutral eager quantization
@@ -56,6 +57,8 @@ sent through the central HID endpoint.
         axis-mode = <0>;
         snap-x-ratio = <5 8>;
         snap-y-ratio = <1 1>;
+        snap-vertical-sector-deg = <120>;
+        snap-angle-offset-deg = <30>;
         snap-events = <2>;
         snap-immediate = <200>;
         snap-lock-ms = <175>;
@@ -128,6 +131,18 @@ different values. All supported properties and defaults are documented in
 The selector retains signed X/Y movement while undecided. Once it selects an
 axis, all buffered movement on that axis is emitted. Cross-axis movement is
 also retained during the lock window and emitted if an axis switch succeeds.
+
+Set `snap-vertical-sector-deg` from `1` through `179` to use angular sectors.
+The value is the width assigned to each of up and down; each horizontal
+direction receives `180 - snap-vertical-sector-deg`. For example, `120` gives
+up/down 120 degrees each and left/right 60 degrees each. Zero keeps the legacy
+ratio selector.
+
+`snap-angle-offset-deg` rotates the sector centers in physical input
+coordinates before `invert-x` or `invert-y` is applied. Positive values rotate
+the vertical center toward negative X (left), so `30` shifts it left by 30
+degrees. This rotates classification boundaries only; output remains on the
+selected HID wheel axis and keeps the existing per-axis scale.
 
 ## Tests
 
