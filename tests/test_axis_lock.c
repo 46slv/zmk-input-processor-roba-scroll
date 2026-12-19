@@ -139,6 +139,55 @@ static void positive_offset_rotates_vertical_center_left(void) {
 static void angular_boundary_never_selects_an_empty_component(void) {
     assert(choose_vector(&offset_cfg, -100, 0) == ROBA_AXIS_X);
     assert(choose_vector(&offset_cfg, 0, 100) == ROBA_AXIS_Y);
+    /* Near-boundary small vectors must not be flipped by truncation of the
+     * rotated components. */
+    assert(choose_vector(&offset_cfg, 4, 8) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, 8, 15) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, -4, -8) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, -8, -15) == ROBA_AXIS_Y);
+    assert(choose_vector(&offset_cfg, 8, 4) == ROBA_AXIS_X);
+    assert(choose_vector(&offset_cfg, 15, 8) == ROBA_AXIS_X);
+}
+
+static void zero_axis_events_do_not_hold_or_clear_lock(void) {
+    struct roba_axis_lock_config c = offset_cfg;
+    c.idle_reset_ms = 0;
+    struct roba_axis_lock_state s = {0};
+    struct roba_axis_lock_result r =
+        roba_axis_lock_feed(&s, &c, ROBA_AXIS_X, 0, 0);
+    assert(r.action == ROBA_AXIS_WAIT);
+    r = roba_axis_lock_feed(&s, &c, ROBA_AXIS_Y, 10, 1);
+    assert(r.action == ROBA_AXIS_OUTPUT && r.direction == ROBA_AXIS_Y &&
+           r.value == 10);
+
+    /* Continuous X movement paired with the PMW3610's zero Y events.  The Y=0
+     * event must not refresh the 175 ms guard or clear retained X input. */
+    int switched = 0;
+    int32_t switched_value = 0;
+    int64_t switch_t = -1;
+    int64_t lock_expiry_t = 1 + c.lock_ms;
+    for (int i = 0; i < 26; i++) {
+        int64_t t = 10 + (int64_t)i * 8;
+        r = roba_axis_lock_feed(&s, &c, ROBA_AXIS_X, 6, t);
+        if (r.action == ROBA_AXIS_OUTPUT && r.direction == ROBA_AXIS_X) {
+            if (!switched) {
+                switched = 1;
+                switched_value = r.value;
+                switch_t = t;
+            }
+        }
+        assert(!switched || t >= lock_expiry_t);
+        r = roba_axis_lock_feed(&s, &c, ROBA_AXIS_Y, 0, t);
+        assert(r.action == ROBA_AXIS_OUTPUT);
+        assert(r.direction == (switched ? ROBA_AXIS_X : ROBA_AXIS_Y));
+        assert(r.value == 0);
+    }
+    assert(switched == 1);
+    assert(switch_t >= lock_expiry_t);
+    /* Every X=6 event before the switch (including the switch event) is
+     * retained and flushed once. */
+    int32_t expected_x_events = (int32_t)((switch_t - 10) / 8) + 1;
+    assert(switched_value == expected_x_events * 6);
 }
 
 int main(void) {
@@ -152,6 +201,7 @@ int main(void) {
     angular_sectors_set_vertical_and_horizontal_widths();
     positive_offset_rotates_vertical_center_left();
     angular_boundary_never_selects_an_empty_component();
+    zero_axis_events_do_not_hold_or_clear_lock();
     puts("axis-lock tests passed");
     return 0;
 }
