@@ -204,6 +204,20 @@ static inline struct roba_axis_lock_result roba_axis_lock_feed(
     state->has_event = true;
 
     if (state->direction != ROBA_AXIS_NONE) {
+        if (value == 0) {
+            /* PMW3610 reports both X and Y on every motion burst, including
+             * a zero-valued non-moving axis.  A zero event is not motion on
+             * the locked axis: it must not clear retained cross-axis input,
+             * consume the event guard, or extend the time guard.  Otherwise
+             * continuous motion on the other axis keeps producing zero events
+             * on the locked axis and the lock can never expire.  Emit a zero
+             * keep-alive on the locked axis so listener sync/timing state is
+             * preserved. */
+            result.action = ROBA_AXIS_OUTPUT;
+            result.direction = state->direction;
+            result.value = 0;
+            return result;
+        }
         if (state->lock_events_remaining > 0) state->lock_events_remaining--;
         if (event_axis == state->direction) {
             roba_axis_clear_pending(state);
