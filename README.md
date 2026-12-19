@@ -116,6 +116,17 @@ remainder and repaid by later same-direction input. Reversing direction clears
 only the old axis remainder, so a slow reversal does not pause while cancelling
 fractional movement from the previous direction. It defaults to zero.
 
+`decel-samples` controls in-event deceleration arming (default `3`). Set it to
+`0` to disable in-event arming: coast then starts only from release/stop
+detection, so continuing slow input never launches inertia while the ball is
+still being moved.
+
+When `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING` is enabled, direct-HID coast reports
+are normalized with the same HID Resolution Multiplier factor as the input
+listener's active path (`roba_resolution_scale`). Pair this with a ZMK listener
+that emits the scaled value using the physical multiplier `P = L + 1`; the
+default `wheel = 15` (`P = 16`) is the identity and leaves output unchanged.
+
 The example above is the current roBa low-speed trial preset. Sensor CPI,
 polling rate, host smooth-scrolling support, and desired feel can require
 different values. All supported properties and defaults are documented in
@@ -153,7 +164,7 @@ make -C tests clean test
 make -C tests clean
 ```
 
-The suite contains 162 fixed-point inertia/scaling checks plus axis-lock tests
+The suite contains 188 fixed-point inertia/scaling checks plus axis-lock tests
 for retained input, immediate selection, switching, idle reset, and free mode.
 
 ## Hardware Status
