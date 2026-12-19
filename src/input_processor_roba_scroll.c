@@ -865,15 +865,19 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
 static bool filter_and_retain_axis(struct scroll_inertia_data *data,
                                    const struct scroll_inertia_config *cfg,
                                    struct input_event *event,
-                                   int64_t now) {
+                                   int64_t now,
+                                   int32_t *tracked_raw_value) {
+    *tracked_raw_value = event->value;
     if (event->type != INPUT_EV_REL ||
         (event->code != INPUT_REL_WHEEL && event->code != INPUT_REL_HWHEEL)) {
         return true;
     }
 
+    int32_t event_raw = event->value;
     enum roba_axis_direction event_axis = event->code == INPUT_REL_HWHEEL
         ? ROBA_AXIS_X
         : ROBA_AXIS_Y;
+    enum roba_axis_direction prev_direction = data->axis_lock.direction;
     struct roba_axis_lock_config axis_cfg = cfg->axis_lock;
     if (unlock_active(cfg)) axis_cfg.mode = 1;
     bool free_mode = axis_cfg.mode == 1;
@@ -882,6 +886,7 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         roba_axis_lock_reset(&data->axis_lock);
         clear_active_output_fields(data);
         data->axis_free_active = free_mode;
+        prev_direction = data->axis_lock.direction;
     }
     struct roba_axis_lock_result result = roba_axis_lock_feed(
         &data->axis_lock, &axis_cfg, event_axis, event->value, now);
@@ -896,11 +901,26 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         return false;
     }
 
+    bool switched_locked = false;
+    int32_t raw_delta = 0;
     if (result.direction_changed && !free_mode) {
         /* A new selected axis is a new gesture. Cancel a previous coast and
          * clear the old axis velocity before feeding the retained delta. */
         to_idle(data);
         clear_active_output_fields(data);
+        if (prev_direction != ROBA_AXIS_NONE && result.direction != prev_direction) {
+            /* Lock expiry flushed the retained cross-axis movement as one
+             * event. Track velocity from this event's own per-report delta,
+             * not the whole retained burst, or the spike looks like a huge
+             * sudden deceleration and arms a false coast. The output value
+             * still carries the full retained distance. */
+            switched_locked = true;
+            raw_delta = event_raw;
+            if ((result.direction == ROBA_AXIS_X && cfg->invert_x) ||
+                (result.direction == ROBA_AXIS_Y && cfg->invert_y)) {
+                raw_delta = raw_delta == INT32_MIN ? INT32_MAX : -raw_delta;
+            }
+        }
     }
 
     event->code = result.direction == ROBA_AXIS_X
@@ -911,6 +931,7 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         (result.direction == ROBA_AXIS_Y && cfg->invert_y)) {
         event->value = event->value == INT32_MIN ? INT32_MAX : -event->value;
     }
+    *tracked_raw_value = switched_locked ? raw_delta : event->value;
     return true;
 }
 
@@ -1074,7 +1095,8 @@ static int scroll_inertia_handle_event(const struct device *dev,
     const struct scroll_inertia_config *cfg = dev->config;
 
     int64_t now = k_uptime_get();
-    if (!filter_and_retain_axis(data, cfg, event, now)) {
+    int32_t filtered_value = event->value;
+    if (!filter_and_retain_axis(data, cfg, event, now, &filtered_value)) {
         return ZMK_INPUT_PROC_STOP;
     }
 
@@ -1109,7 +1131,7 @@ static int scroll_inertia_handle_event(const struct device *dev,
      * because that's what flows downstream as the direct scroll
      * output and what the COASTING absorb/bump logic compares
      * against the inertia velocity. */
-    int32_t raw_value = event->value;
+    int32_t raw_value = filtered_value;
 
     /* Apply pending cross-axis magnitude merge if we're in a
      * single-axis mode and the previous event stashed a value.
