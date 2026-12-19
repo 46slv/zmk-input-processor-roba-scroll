@@ -888,7 +888,11 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
 
     if (result.action == ROBA_AXIS_WAIT) {
         event->value = 0;
-        event->sync = false;
+        /* Keep event->sync intact. A WAIT event only zeroes this event's
+         * delta; if the other axis event from the same report already
+         * passed (e.g. X while the lock is on the X axis, with the driver's
+         * Y=0 event arriving second with sync=true), clearing sync here
+         * drops the pending HID report for that earlier event. */
         return false;
     }
 
