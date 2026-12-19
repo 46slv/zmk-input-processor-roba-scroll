@@ -239,6 +239,7 @@ struct scroll_inertia_data {
 
     /* Timestamp of the last event (for gesture-timeout detection) */
     int64_t last_event_time;
+    bool last_event_valid;
 
     /* Set true when leaving COASTING (reverse-flick, cross-axis break,
      * suppress-limit, stale-inertia, or natural decay).  While true,
@@ -317,12 +318,13 @@ static inline void update_tracked_axis(struct scroll_inertia_data *data,
                                        int32_t *vel, int32_t *peak) {
     int32_t prev_peak = *peak;
     *vel = update_velocity_ema(raw_value, *vel, cfg);
-    data->total_movement += abs32(raw_value);
+    data->total_movement = roba_add_sat(data->total_movement,
+                                        roba_abs_sat(raw_value));
     bool reversed = peak_reversed(*vel, prev_peak);
     *peak = update_peak(*vel, prev_peak, cfg);
     if (reversed) {
         data->decel_count = 0;
-        data->total_movement = abs32(raw_value);
+        data->total_movement = roba_abs_sat(raw_value);
         data->tracking_count = 1;
     }
 }
@@ -351,6 +353,13 @@ static void clear_coasting_fields(struct scroll_inertia_data *data) {
     data->accum_y = 0;
     data->suppress_count = 0;
     data->cross_axis_accumulated = 0;
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* Fractional coast output belongs to the coasting gesture.  Clear it
+     * with the other coast state so a new gesture, a direction reversal,
+     * or a layer/endpoint reset cannot inherit stale resolution residue. */
+    data->smooth_rem_x = 0;
+    data->smooth_rem_y = 0;
+#endif
 }
 
 static void clear_active_output_fields(struct scroll_inertia_data *data) {
@@ -373,6 +382,8 @@ static void to_idle(struct scroll_inertia_data *data) {
      * A to_idle from TRACKING or from IDLE itself means any prior
      * post-coast credit is spent without arming — clear it. */
     data->post_coast = was_coasting;
+    data->last_event_time = 0;
+    data->last_event_valid = false;
     data->state = SS_IDLE;
 }
 
@@ -442,7 +453,7 @@ static void to_coasting(struct scroll_inertia_data *data,
      * the upper speed band so the tail still converges at the unscaled
      * rate. */
     data->commit_permille = (int64_t)data->total_movement * 1000
-                            / (data->total_movement + cfg->move);
+                            / ((int64_t)data->total_movement + cfg->move);
     /* Per-axis taper reference, captured post-clamp so taper starts at
      * 1.0 on each live axis regardless of AXIS_BOTH vs single-axis. */
     data->init_vel_y = abs32(data->vel_y);
@@ -503,7 +514,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
     bool is_y = (event->code == INPUT_REL_WHEEL  && ax != AXIS_X);
     bool is_x = (event->code == INPUT_REL_HWHEEL && ax != AXIS_Y);
 
-    data->tracking_count++;
+    if (data->tracking_count < INT32_MAX) data->tracking_count++;
 
     /* Direction reversal on the tracked axis resets gesture-wide state
      * (decel_count, total_movement, tracking_count) so the old
@@ -557,7 +568,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
         }
 
         if (decelerating) {
-            data->decel_count++;
+            if (data->decel_count < INT32_MAX) data->decel_count++;
             if (data->decel_count >= cfg->decel_samples) {
                 to_coasting(data, cfg);
                 event->value = 0;
@@ -635,7 +646,10 @@ static bool coast_same_dir(struct scroll_inertia_data *data,
                            struct input_event *event,
                            int32_t *axis_vel,
                            int32_t compare_vel) {
-    int32_t event_vel_fp = event->value * FP_SCALE;
+    int64_t event_fp64 = (int64_t)event->value * FP_SCALE;
+    int32_t event_vel_fp = event_fp64 > INT32_MAX ? INT32_MAX
+                         : event_fp64 < INT32_MIN ? INT32_MIN
+                         : (int32_t)event_fp64;
 
     if (abs32(event_vel_fp) > abs32(compare_vel)) {
         *axis_vel = event_vel_fp;
@@ -669,7 +683,7 @@ static bool coast_same_dir(struct scroll_inertia_data *data,
     bool clearly_weaker = abs32(event_vel_fp) < (abs32(compare_vel) >> 1);
     if (coast_age < cfg->handoff_ms || !clearly_weaker) {
         event->value = 0;
-        data->suppress_count++;
+        if (data->suppress_count < INT32_MAX) data->suppress_count++;
         if (data->suppress_count >= cfg->suppress_limit) {
             to_tracking_from_coasting(data);
         }
@@ -774,6 +788,12 @@ static bool handle_tracked_in_coasting_both(struct scroll_inertia_data *data,
     *axis_vel   = 0;
     *axis_peak  = 0;
     *axis_accum = 0;
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* The reversed axis starts a new gesture on this axis; drop its
+     * fractional coast output residue with the axis accumulators. */
+    if (is_y) data->smooth_rem_y = 0;
+    else      data->smooth_rem_x = 0;
+#endif
     data->suppress_count = 0;
 
     int32_t other_vel = is_y ? data->vel_x : data->vel_y;
@@ -798,12 +818,13 @@ static void handle_cross_axis(struct scroll_inertia_data *data,
                               const struct scroll_inertia_config *cfg,
                               struct input_event *event) {
     int32_t raw_value = event->value;
-    int32_t cross_mag = abs32(raw_value);
+    int32_t cross_mag = roba_abs_sat(raw_value);
     data->pending_other = raw_value;
     event->value = 0;
 
     if (data->state == SS_COASTING) {
-        data->cross_axis_accumulated += cross_mag;
+        data->cross_axis_accumulated =
+            roba_add_sat(data->cross_axis_accumulated, cross_mag);
         if (data->cross_axis_accumulated >= cfg->move) {
             /* Vigorous cross-axis rolling — user is driving the
              * untracked axis.  Drop the silent coast so they regain
@@ -832,12 +853,12 @@ static void handle_cross_axis(struct scroll_inertia_data *data,
         *vel_cross  = update_velocity_ema(raw_value, *vel_cross, cfg);
         *peak_cross = update_peak(*vel_cross, *peak_cross, cfg);
 
-        data->tracking_count++;
+        if (data->tracking_count < INT32_MAX) data->tracking_count++;
         /* total_movement receives the raw cross-axis magnitude.  The
          * tracked-axis handler now feeds EMA/peak/total from raw
          * (unmerged) values too, so no double-counting: each event
          * contributes its own |delta| exactly once. */
-        data->total_movement += cross_mag;
+        data->total_movement = roba_add_sat(data->total_movement, cross_mag);
 
         k_work_reschedule(&data->stop_detect_work,
                           K_MSEC(cfg->release_ms));
@@ -858,7 +879,7 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
                                    int64_t now) {
     /* Gesture timeout: long silence means the next event is a brand
      * new gesture.  Applies in any state. */
-    if (data->last_event_time > 0 &&
+    if (data->last_event_valid &&
         now - data->last_event_time > cfg->gesture_timeout_ms) {
         return true;
     }
@@ -866,8 +887,8 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
     /* Stale-inertia: inertia is scheduled but the event stream has
      * paused long enough that the coast is no longer "live".  Only
      * meaningful in COASTING. */
-    int32_t tick_ms = safe_tick_ms(cfg->tick_ms);
-    if (data->state == SS_COASTING && data->last_event_time > 0 &&
+    int64_t tick_ms = safe_tick_ms(cfg->tick_ms);
+    if (data->state == SS_COASTING && data->last_event_valid &&
         now - data->last_event_time > tick_ms * 2) {
         return true;
     }
@@ -1116,6 +1137,9 @@ static int scroll_inertia_handle_event(const struct device *dev,
                                        struct input_event *event,
                                        uint32_t param1, uint32_t param2,
                                        struct zmk_input_processor_state *state) {
+    (void)param1;
+    (void)param2;
+    (void)state;
     struct scroll_inertia_data *data = dev->data;
     const struct scroll_inertia_config *cfg = dev->config;
 
@@ -1138,6 +1162,7 @@ static int scroll_inertia_handle_event(const struct device *dev,
         to_idle(data);
     }
     data->last_event_time = now;
+    data->last_event_valid = true;
 
     /* Cross-axis events are self-contained: they don't enter the state
      * machine dispatch (they're buffered/counted and early-returned). */
@@ -1222,6 +1247,8 @@ static int scroll_inertia_init(const struct device *dev) {
     roba_axis_lock_reset(&data->axis_lock);
     data->axis_free_active = false;
     clear_active_output_fields(data);
+    data->last_event_time = 0;
+    data->last_event_valid = false;
     k_work_init_delayable(&data->stop_detect_work, stop_detect_handler);
     k_work_init_delayable(&data->inertia_tick_work, inertia_tick_handler);
     return 0;

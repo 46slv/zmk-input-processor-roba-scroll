@@ -136,7 +136,7 @@ properties:
   friction:
     type: int
     default: 35
-    description: "Additive deceleration in permille of a scroll unit per tick."
+    description: "Additive Coulomb deceleration per tick, applied to the tracked fixed-point input velocity (before scale/scale-div) as floor(friction * 256 / 1000). Kept in these units for compatibility with existing hardware-tuned presets."
   stop:
     type: int
     default: 7

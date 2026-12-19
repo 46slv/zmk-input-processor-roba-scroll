@@ -90,6 +90,13 @@ static void test_fast_magnitude(void) {
     /* Negative handling via abs32. */
     ASSERT_EQ("(-100,-100)", fast_magnitude(-100, -100), 150);
     ASSERT_EQ("(-1000,500)", fast_magnitude(-1000, 500), 1250);
+    /* Extreme retained values saturate instead of overflowing int32. */
+    ASSERT_EQ("(INT32_MAX,0)", fast_magnitude(INT32_MAX, 0), INT32_MAX);
+    ASSERT_EQ("(INT32_MAX,2)", fast_magnitude(INT32_MAX, 2), INT32_MAX);
+    ASSERT_EQ("(INT32_MIN,INT32_MIN)",
+              fast_magnitude(INT32_MIN, INT32_MIN), INT32_MAX);
+    ASSERT_EQ("abs32(INT32_MIN)", abs32(INT32_MIN), INT32_MAX);
+    ASSERT_EQ("abs32(INT32_MIN+1)", abs32(INT32_MIN + 1), INT32_MAX);
 }
 
 /* ------------------------------------------------------------------ */
@@ -110,6 +117,9 @@ static void test_isqrt64(void) {
     /* Negative input guarded to 0 (Newton would loop otherwise). */
     ASSERT_EQ("neg guarded",  isqrt64(-1), 0);
     ASSERT_EQ("neg big",      isqrt64(INT64_MIN), 0);
+    /* INT64_MAX must not overflow the initial (x + 1) / 2 step; the
+     * integer root exceeds int32 and is returned in 64 bits. */
+    ASSERT_EQ("INT64_MAX floor root", isqrt64(INT64_MAX), 3037000499LL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -141,6 +151,11 @@ static void test_exact_magnitude(void) {
      * 150000² × 2 ≈ 4.5e10 — needs int64.  sqrt(2) * 150000 ≈ 212132. */
     ASSERT_EQ("large (150000,150000)",
               exact_magnitude(150000, 150000), 212132);
+    /* Overflow guard for extreme int32 vectors: saturate at INT32_MAX. */
+    ASSERT_EQ("(INT32_MAX,INT32_MAX)",
+              exact_magnitude(INT32_MAX, INT32_MAX), INT32_MAX);
+    ASSERT_EQ("(INT32_MIN,INT32_MAX)",
+              exact_magnitude(INT32_MIN, INT32_MAX), INT32_MAX);
 }
 
 /* ------------------------------------------------------------------ */
@@ -228,6 +243,16 @@ static void test_update_velocity_ema(void) {
     tight.limit_fp = 100;
     ASSERT_EQ("upper clamp",  update_velocity_ema(10000, 0, &tight), 100);
     ASSERT_EQ("lower clamp",  update_velocity_ema(-10000, 0, &tight), -100);
+
+    /* Extreme raw input must remain in int64 and clamp rather than narrow. */
+    ASSERT_EQ("INT32_MAX raw clamps high",
+              update_velocity_ema(INT32_MAX, 0, &cfg), cfg.limit_fp);
+    ASSERT_EQ("INT32_MIN raw clamps low",
+              update_velocity_ema(INT32_MIN, 0, &cfg), -cfg.limit_fp);
+    ASSERT_EQ("INT16 extreme clamps high",
+              update_velocity_ema(INT16_MAX, 0, &cfg), cfg.limit_fp);
+    ASSERT_EQ("INT16 extreme clamps low",
+              update_velocity_ema(INT16_MIN, 0, &cfg), -cfg.limit_fp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -529,6 +554,49 @@ static void test_accumulate_and_emit(void) {
     ASSERT_EQ("emit -1",           e, -1);
     ASSERT_EQ("remainder 0 neg",   accum, 0);
 
+    /* Whole units truncate toward zero symmetrically: a negative
+     * fractional remainder must not borrow a whole unit early. */
+    accum = 0;
+    e = accumulate_and_emit(-FP_SCALE / 2, &accum, &cfg, 1000);
+    ASSERT_EQ("half negative waits", e, 0);
+    ASSERT_EQ("half negative remainder sign", accum, -FP_SCALE / 2);
+    e = accumulate_and_emit(-FP_SCALE / 2, &accum, &cfg, 1000);
+    ASSERT_EQ("second half negative emits -1", e, -1);
+    ASSERT_EQ("negative remainder clears", accum, 0);
+
+    accum = 0;
+    e = accumulate_and_emit(FP_SCALE / 2, &accum, &cfg, 1000);
+    ASSERT_EQ("half positive waits", e, 0);
+    ASSERT_EQ("half positive remainder sign", accum, FP_SCALE / 2);
+    e = accumulate_and_emit(FP_SCALE / 2, &accum, &cfg, 1000);
+    ASSERT_EQ("second half positive emits 1", e, 1);
+    ASSERT_EQ("positive remainder clears", accum, 0);
+
+    /* Repeated fractional input must emit mirrored whole-unit totals. */
+    int32_t pos_accum = 0;
+    int32_t neg_accum = 0;
+    int32_t pos_total = 0;
+    int32_t neg_total = 0;
+    for (int i = 0; i < 16; i++) {
+        int16_t ep = accumulate_and_emit(56, &pos_accum, &cfg, 1000);
+        int16_t en = accumulate_and_emit(-56, &neg_accum, &cfg, 1000);
+        ASSERT_EQ("fractional mirror emit", en, -ep);
+        pos_total += ep;
+        neg_total += en;
+    }
+    ASSERT_EQ("positive fractional total", pos_total, 3);
+    ASSERT_EQ("negative fractional total", neg_total, -3);
+    ASSERT_EQ("positive fractional residual", pos_accum, 128);
+    ASSERT_EQ("negative fractional residual", neg_accum, -128);
+
+    /* Large accumulation saturates instead of narrowing through a cast. */
+    accum = INT32_MAX;
+    e = accumulate_and_emit(INT32_MAX, &accum, &cfg, 1000);
+    ASSERT_EQ("huge positive emit clamps", e, INT16_MAX);
+    accum = INT32_MIN;
+    e = accumulate_and_emit(INT32_MIN, &accum, &cfg, 1000);
+    ASSERT_EQ("huge negative emit clamps", e, INT16_MIN);
+
     /* Scaled ratio 4:675 (the recommended pairing). */
     cfg.scale = 4;
     cfg.scale_div = 675;
@@ -633,6 +701,19 @@ static void test_scale_active_with_remainder(void) {
     ASSERT_EQ("active output clamps",
               scale_active_with_remainder(INT32_MAX, &remainder, &direction, &cfg),
               INT32_MAX);
+
+    /* Eager phase advance saturates near INT64_MAX without overflow. */
+    cfg.scale = 1000;
+    cfg.scale_div = 1000;
+    cfg.active_low_speed_threshold = 20;
+    cfg.active_low_speed_eager = 500;
+    remainder = INT64_MAX;
+    direction = 1;
+    ASSERT_EQ("eager near INT64_MAX clamps",
+              scale_active_with_remainder(1, &remainder, &direction, &cfg),
+              INT32_MAX);
+    ASSERT_TRUE("remainder stays valid near INT64_MAX",
+                remainder >= 0 && remainder < 1000);
 }
 
 static void test_resolution_scale(void) {

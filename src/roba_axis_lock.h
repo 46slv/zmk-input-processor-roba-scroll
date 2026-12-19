@@ -159,7 +159,14 @@ static inline void roba_axis_start_lock(struct roba_axis_lock_state *state,
                                         int64_t now_ms) {
     state->direction = direction;
     state->lock_events_remaining = config->lock_events;
-    state->lock_expires_at_ms = config->lock_ms > 0 ? now_ms + config->lock_ms : 0;
+    if (config->lock_ms > 0) {
+        state->lock_expires_at_ms =
+            now_ms > INT64_MAX - (int64_t)config->lock_ms
+                ? INT64_MAX
+                : now_ms + config->lock_ms;
+    } else {
+        state->lock_expires_at_ms = 0;
+    }
 }
 
 static inline void roba_axis_accumulate(struct roba_axis_lock_state *state,
@@ -172,7 +179,7 @@ static inline void roba_axis_accumulate(struct roba_axis_lock_state *state,
         state->pending_y = roba_add_sat(state->pending_y, value);
         state->abs_y = roba_add_sat(state->abs_y, roba_abs_sat(value));
     }
-    state->event_count++;
+    if (state->event_count < INT32_MAX) state->event_count++;
 }
 
 static inline void roba_axis_clear_pending(struct roba_axis_lock_state *state) {

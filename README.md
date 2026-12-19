@@ -103,6 +103,12 @@ scroller {
 second scroll scaler after this processor. Keep pointer acceleration out of
 the scroll chain unless its effect on flick detection is intentional.
 
+`friction` is subtracted from the tracked fixed-point input velocity (before
+`scale`/`scale-div`) using `floor(friction * 256 / 1000)`. It is intentionally
+kept in these units so existing hardware-tuned presets keep their behavior;
+the binding documents the effective conversion rather than treating `friction`
+as a per-output-unit permille.
+
 `active-low-speed-threshold` and `active-low-speed-boost` affect only active
 events below the threshold. The boost is strongest at the smallest nonzero
 delta and tapers linearly to zero, leaving velocity tracking, inertia arming,
@@ -164,8 +170,14 @@ make -C tests clean test
 make -C tests clean
 ```
 
-The suite contains 188 fixed-point inertia/scaling checks plus axis-lock tests
-for retained input, immediate selection, switching, idle reset, and free mode.
+The suite contains 232 fixed-point math checks, axis-lock state-machine tests
+for retained input, immediate selection, switching, idle reset, free mode,
+zero-axis keepalive, saturation, and extreme vectors, plus processor
+integration tests built with both `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING=0`
+and `=1` (597 and 632 checks). The integration tests cover release-only coast
+arming, HID sync preservation, gesture/stale timeout at uptime zero, extreme
+and saturated input, opposite-direction output symmetry, and smooth remainder
+reset on idle, direction reversal, layer off, and endpoint change.
 
 ## Hardware Status
 

@@ -84,34 +84,67 @@ struct scroll_inertia_config {
     struct roba_axis_lock_config axis_lock;
 };
 
-static inline int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
+static inline int32_t abs32(int32_t v) {
+    return v < 0 ? (v == INT32_MIN ? INT32_MAX : -v) : v;
+}
+
+/* Saturating int64 arithmetic helpers for arithmetic paths that can
+ * receive saturated retained sums or pathological devicetree values. */
+static inline int64_t roba_add_sat64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+
+static inline int64_t roba_mul_sat64(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) return INT64_MAX;
+        } else {
+            if (b < INT64_MIN / a) return INT64_MIN;
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) return INT64_MIN;
+        } else {
+            if (a < INT64_MAX / b) return INT64_MAX;
+        }
+    }
+    return a * b;
+}
 
 /* Integer approximation of sqrt(a² + b²).
  * Uses max(|a|,|b|) + min(|a|,|b|)/2  (max error ~12% at atan(1/2),
  * +6% at 45°; always overestimates, so a diagonal is never *smaller*
- * than the true magnitude). */
+ * than the true magnitude).  Inputs are widened to int64 and the
+ * result saturates at INT32_MAX so extreme retained values cannot
+ * overflow. */
 static inline int32_t fast_magnitude(int32_t a, int32_t b) {
-    int32_t aa = abs32(a);
-    int32_t bb = abs32(b);
-    int32_t hi = aa > bb ? aa : bb;
-    int32_t lo = aa > bb ? bb : aa;
-    return hi + (lo >> 1);
+    int64_t aa = a < 0 ? -(int64_t)a : (int64_t)a;
+    int64_t bb = b < 0 ? -(int64_t)b : (int64_t)b;
+    int64_t hi = aa > bb ? aa : bb;
+    int64_t lo = aa > bb ? bb : aa;
+    int64_t mag = hi + (lo >> 1);
+    return mag > INT32_MAX ? INT32_MAX : (int32_t)mag;
 }
 
 /* Integer square root of a non-negative 64-bit value, rounded down.
  * Newton's iteration converges in ≤ 6 steps for inputs up to the
  * int64 range.  Kept integer-only to preserve the codebase's no-libm
  * policy; FPU-enabled ZMK targets would be marginally faster with
- * sqrtf, but the savings don't justify the libm dependency. */
-static inline int32_t isqrt64(int64_t n) {
+ * sqrtf, but the savings don't justify the libm dependency.
+ * The return type is int64 because sqrt(INT64_MAX) exceeds INT32_MAX;
+ * exact_magnitude() saturates back to int32 for its callers. */
+static inline int64_t isqrt64(int64_t n) {
     if (n <= 0) return 0;
     int64_t x = n;
-    int64_t y = (x + 1) >> 1;
+    int64_t y = (x >> 1) + (x & 1);
     while (y < x) {
         x = y;
         y = (x + n / x) >> 1;
     }
-    return (int32_t)x;
+    return x;
 }
 
 /* Exact integer magnitude: floor(sqrt(a² + b²)).
@@ -120,7 +153,8 @@ static inline int32_t isqrt64(int64_t n) {
 static inline int32_t exact_magnitude(int32_t a, int32_t b) {
     int64_t aa = (int64_t)a * a;
     int64_t bb = (int64_t)b * b;
-    return isqrt64(aa + bb);
+    int64_t root = isqrt64(aa + bb);
+    return root > INT32_MAX ? INT32_MAX : (int32_t)root;
 }
 
 /* Magnitude dispatcher.  All internal call sites that used to invoke
@@ -224,8 +258,9 @@ static inline int32_t scale_active_with_remainder(
          * distance. Any early whole unit is borrowed from the retained
          * remainder and repaid by later same-direction input. */
         if (eager > 500) eager = 500;
-        int64_t advance = accumulator_divisor * eager / 1000;
-        divided_remainder += input_direction > 0 ? advance : -advance;
+        int64_t advance = accumulator_divisor * (int64_t)eager / 1000;
+        divided_remainder = roba_add_sat64(
+            divided_remainder, input_direction > 0 ? advance : -advance);
     }
 
     int64_t output = divided_remainder / accumulator_divisor;
@@ -244,13 +279,19 @@ static inline int32_t scale_active_with_remainder(
  * strict toolchains.
  * ------------------------------------------------------------------ */
 
-/* EMA velocity update: vel = (delta * gain + vel * blend) / 1000, clamped. */
+/* EMA velocity update: vel = (delta * gain + vel * blend) / 1000, clamped.
+ * The accumulation is done and clamped in int64 so saturated or
+ * extreme raw deltas cannot narrow before the limit check. */
 static inline int32_t update_velocity_ema(int32_t raw_value, int32_t vel,
                                           const struct scroll_inertia_config *cfg) {
-    int32_t delta_fp = raw_value * FP_SCALE;
-    int32_t updated = ((int64_t)delta_fp * cfg->gain +
-                       (int64_t)vel * cfg->blend) / 1000;
-    return clamp_velocity(updated, cfg->limit_fp);
+    int64_t delta_fp = (int64_t)raw_value * FP_SCALE;
+    int64_t sum = roba_add_sat64(
+        roba_mul_sat64(delta_fp, cfg->gain),
+        roba_mul_sat64((int64_t)vel, cfg->blend));
+    int64_t updated = sum / 1000;
+    if (updated > cfg->limit_fp) return cfg->limit_fp;
+    if (updated < -(int64_t)cfg->limit_fp) return -cfg->limit_fp;
+    return (int32_t)updated;
 }
 
 /* Did the velocity flip direction relative to the peak?  Guarded
@@ -392,14 +433,25 @@ static inline void apply_decay_2d(int32_t *vel_y, int32_t *vel_x,
 
 /* Accumulate sub-unit velocity into *accum and emit the whole-unit
  * delta, keeping the fractional remainder in *accum so slow tails
- * still tick out discrete scroll events. */
+ * still tick out discrete scroll events.
+ *
+ * Whole units truncate toward zero in both directions (C division
+ * semantics) instead of using an implementation-defined arithmetic
+ * right shift.  The remainder therefore keeps the sign of the
+ * accumulated delta and positive/negative motion of equal magnitude
+ * emits the same number of whole units. */
 static inline int16_t accumulate_and_emit(int32_t vel, int32_t *accum,
                                           const struct scroll_inertia_config *cfg,
                                           int32_t sdiv) {
-    *accum += (int64_t)vel * cfg->scale / sdiv;
-    int16_t emit = (int16_t)(*accum >> FP_SHIFT);
-    *accum -= (int32_t)emit * FP_SCALE;
-    return emit;
+    int64_t delta = (int64_t)vel * cfg->scale / sdiv;
+    int64_t acc = (int64_t)*accum + delta;
+    if (acc > INT32_MAX) acc = INT32_MAX;
+    else if (acc < INT32_MIN) acc = INT32_MIN;
+    int64_t emit = acc / FP_SCALE;
+    *accum = (int32_t)(acc - emit * FP_SCALE);
+    if (emit > INT16_MAX) return INT16_MAX;
+    if (emit < INT16_MIN) return INT16_MIN;
+    return (int16_t)emit;
 }
 
 #endif /* ZMK_INPUT_PROCESSOR_ROBA_SCROLL_MATH_H */
