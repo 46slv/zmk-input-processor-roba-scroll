@@ -83,18 +83,22 @@ static inline enum roba_axis_direction roba_axis_choose_sector(
     const struct roba_axis_lock_config *config) {
     /* Positive offset rotates the vertical center toward negative X (left).
      * Rotate the retained physical vector into that snap frame. */
-    int64_t horizontal = state->pending_x;
-    int64_t vertical = state->pending_y;
+    /* Keep rotated components scaled by 10000 until after the boundary
+     * comparison. Dividing here truncated both components toward zero and
+     * flipped the chosen axis for small vectors near a sector boundary
+     * (e.g. physical (4,8) at 63.4 degrees selected X instead of Y). */
+    int64_t horizontal = (int64_t)state->pending_x * 10000;
+    int64_t vertical = (int64_t)state->pending_y * 10000;
     if (config->angle_offset_deg != 0) {
         int32_t offset_x2 = (config->angle_offset_deg % 360) * 2;
         int32_t sin_offset = roba_sin_half_deg(offset_x2);
         int32_t cos_offset = roba_sin_half_deg(180 - offset_x2);
         horizontal =
-            ((int64_t)state->pending_x * cos_offset +
-             (int64_t)state->pending_y * sin_offset) / 10000;
+            (int64_t)state->pending_x * cos_offset +
+            (int64_t)state->pending_y * sin_offset;
         vertical =
-            (-(int64_t)state->pending_x * sin_offset +
-             (int64_t)state->pending_y * cos_offset) / 10000;
+            -(int64_t)state->pending_x * sin_offset +
+            (int64_t)state->pending_y * cos_offset;
     }
 
     /* Each vertical direction receives vertical_sector_deg. The remaining
