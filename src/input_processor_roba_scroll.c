@@ -78,6 +78,9 @@
 #include <drivers/input_processor.h>
 #include <zmk/hid.h>
 #include <zmk/endpoints.h>
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+#include <zmk/pointing/resolution_multipliers.h>
+#endif
 #include <zmk/keymap.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/layer_state_changed.h>
@@ -195,6 +198,16 @@ struct scroll_inertia_data {
     /* Sub-unit scroll accumulators */
     int32_t accum_x;
     int32_t accum_y;
+
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* Coast emits direct HID reports, bypassing the input listener's
+     * apply_resolution_scaling(). Keep the same resolution-scaled fraction
+     * (1/16 output units) here so active tracking and coast hand off at the
+     * same host-visible speed on hosts that negotiate a resolution
+     * multiplier. */
+    int16_t smooth_rem_x;
+    int16_t smooth_rem_y;
+#endif
 
     int64_t inertia_start_time;
 
@@ -527,7 +540,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
      * A flick slowing down in X but steady in Y (or vice versa) is
      * still slowing down overall; single-axis decel checks used to
      * miss those cases. */
-    if (armed) {
+    if (armed && cfg->decel_samples > 0) {
         int32_t cur_magnitude = magnitude(data->vel_x, data->vel_y, cfg);
         bool decelerating = false;
         if (cur_magnitude <
@@ -1032,6 +1045,18 @@ static void inertia_tick_handler(struct k_work *work) {
             out_x = emit_y;
             out_y = emit_x;
         }
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+        struct zmk_pointing_resolution_multipliers mult =
+            zmk_pointing_resolution_multipliers_get_current_profile();
+        out_y = roba_resolution_scale(out_y, &data->smooth_rem_y, mult.wheel);
+        out_x = roba_resolution_scale(out_x, &data->smooth_rem_x, mult.hor_wheel);
+        if (out_x == 0 && out_y == 0) {
+            /* Keep fractional residue for the next tick; nothing to send. */
+            k_work_schedule(&data->inertia_tick_work,
+                            K_MSEC(safe_tick_ms(cfg->tick_ms)));
+            return;
+        }
+#endif
         zmk_hid_mouse_movement_set(0, 0);
         zmk_hid_mouse_scroll_set(out_x, out_y);
         /* ZMK renamed zmk_endpoints_send_mouse_report (plural) to

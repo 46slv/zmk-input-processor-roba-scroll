@@ -91,7 +91,7 @@ properties:
   decel-samples:
     type: int
     default: 3
-    description: "Sub-peak samples required to confirm deceleration."
+    description: "Sub-peak samples required to confirm deceleration; 0 disables in-event deceleration (release-only coast arming)."
   decel-ratio:
     type: int
     default: 850

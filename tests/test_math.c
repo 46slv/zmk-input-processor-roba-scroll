@@ -635,6 +635,31 @@ static void test_scale_active_with_remainder(void) {
               INT32_MAX);
 }
 
+static void test_resolution_scale(void) {
+    printf("-- roba_resolution_scale\n");
+    int16_t rem = 0;
+    ASSERT_EQ("res15 identity", roba_resolution_scale(7, &rem, 15), 7);
+    ASSERT_EQ("res15 remainder", rem, 0);
+
+    rem = 0;
+    for (int i = 0; i < 15; i++) {
+        ASSERT_EQ("res0 sub-unit stays zero", roba_resolution_scale(1, &rem, 0), 0);
+    }
+    ASSERT_EQ("res0 16th unit emits", roba_resolution_scale(1, &rem, 0), 1);
+    ASSERT_EQ("res0 remainder clears", rem, 0);
+
+    rem = 0;
+    ASSERT_EQ("res7 alternates 0", roba_resolution_scale(1, &rem, 7), 0);
+    ASSERT_EQ("res7 alternates 1", roba_resolution_scale(1, &rem, 7), 1);
+    ASSERT_EQ("res7 remainder", rem, 0);
+
+    rem = 0;
+    ASSERT_EQ("res7 negative 0", roba_resolution_scale(-1, &rem, 7), 0);
+    ASSERT_EQ("res7 negative rem", rem, -8);
+    ASSERT_EQ("res7 negative -1", roba_resolution_scale(-1, &rem, 7), -1);
+    ASSERT_EQ("res7 negative rem clears", rem, 0);
+}
+
 /* ------------------------------------------------------------------ */
 int main(void) {
     printf("scroll_inertia math unit tests\n");
@@ -651,6 +676,7 @@ int main(void) {
     test_apply_decay_2d();
     test_accumulate_and_emit();
     test_scale_active_with_remainder();
+    test_resolution_scale();
 
     printf("\n%d/%d passed\n", total_tests - failed_tests, total_tests);
     return failed_tests == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

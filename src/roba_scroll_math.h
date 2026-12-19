@@ -149,6 +149,24 @@ static inline int32_t clamp_velocity(int32_t vel, int32_t limit_fp) {
 static inline int32_t safe_scale_div(int32_t v) { return v > 0 ? v : 1; }
 static inline int32_t safe_tick_ms(int32_t v)   { return v > 0 ? v : 1; }
 
+/* Match ZMK's HID Resolution Multiplier normalization for direct-HID coast
+ * reports.  The feature report carries logical L (0..15), physical multiplier
+ * P = L + 1; the host scales wheel deltas by P, so emit (value * P) / 16 with
+ * a carried remainder (1/16 output units).  This is the same arithmetic used
+ * in the patched input_listener apply_resolution_scaling(): P = 16 is the
+ * identity, P = 1 divides by 16, and all multipliers preserve total distance
+ * in the host's normalized units. */
+static inline int16_t roba_resolution_scale(int16_t value, int16_t *remainder,
+                                            uint8_t logical_multiplier) {
+    int32_t p = (int32_t)(logical_multiplier & 0x0F) + 1;
+    int32_t acc = (int32_t)value * p + (int32_t)*remainder;
+    int32_t scaled = acc / 16;
+    *remainder = (int16_t)(acc - scaled * 16);
+    if (scaled > INT16_MAX) return INT16_MAX;
+    if (scaled < INT16_MIN) return INT16_MIN;
+    return (int16_t)scaled;
+}
+
 /* Scale an active integer event while retaining the fractional numerator.
  * This is the active-path counterpart of accumulate_and_emit used by coast. */
 static inline int32_t scale_active_with_remainder(
