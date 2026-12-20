@@ -163,6 +163,63 @@ static int mock_delete_calls;
 static int mock_save_rc;
 static int mock_delete_rc;
 static char mock_last_name[32];
+static void (*mock_save_hook)(void);
+static void (*mock_delete_hook)(void);
+
+struct mock_io_obs {
+    int lock_held;
+    int get_status_rc;
+    bool has_saved;
+    bool dirty;
+    int get_field_rc;
+    int32_t field_current;
+    int32_t field_saved;
+    int set_fields_rc;
+    int mid_edit_rc;
+    int mid_status_rc;
+    bool mid_dirty;
+};
+
+static struct mock_io_obs mock_io;
+
+static void mock_io_observe_enter(void) {
+    mock_io.lock_held = scroll_inertia_data_0.runtime_lock.locked;
+    struct roba_scroll_runtime_status st = {0};
+    mock_io.get_status_rc = roba_scroll_runtime_get_status(&st);
+    mock_io.has_saved = st.has_saved;
+    mock_io.dirty = st.dirty;
+    struct roba_scroll_field_info info = {0};
+    mock_io.get_field_rc = roba_scroll_runtime_get_field(
+        ROBA_SCROLL_FIELD_SCALE, &info);
+    mock_io.field_current = info.current;
+    mock_io.field_saved = info.saved_val;
+}
+
+/* Mutate active RAM while flash I/O is supposedly in progress. */
+static void mock_io_edit_hook(void) {
+    mock_io_observe_enter();
+    struct roba_scroll_field_kv edit[] = {
+        {ROBA_SCROLL_FIELD_FRICTION, 260},
+    };
+    mock_io.set_fields_rc = roba_scroll_runtime_set_fields(edit, 1);
+}
+
+/* Edit and then restore the value so active equals the saved snapshot
+ * again by the time the commit runs. */
+static void mock_io_edit_roundtrip_hook(void) {
+    mock_io_observe_enter();
+    struct roba_scroll_field_kv edit[] = {
+        {ROBA_SCROLL_FIELD_FRICTION, 300},
+    };
+    struct roba_scroll_field_kv restore[] = {
+        {ROBA_SCROLL_FIELD_FRICTION, 260},
+    };
+    mock_io.mid_edit_rc = roba_scroll_runtime_set_fields(edit, 1);
+    struct roba_scroll_runtime_status st = {0};
+    mock_io.mid_status_rc = roba_scroll_runtime_get_status(&st);
+    mock_io.mid_dirty = st.dirty;
+    mock_io.set_fields_rc = roba_scroll_runtime_set_fields(restore, 1);
+}
 
 static void mock_settings_clear(void) {
     mock_present = 0;
@@ -172,7 +229,12 @@ static void mock_settings_clear(void) {
     mock_save_rc = 0;
     mock_delete_rc = 0;
     mock_last_name[0] = '\0';
+    mock_save_hook = NULL;
+    mock_delete_hook = NULL;
     memset(mock_blob, 0, sizeof(mock_blob));
+    memset(&mock_io, 0, sizeof(mock_io));
+    mock_io.field_current = -1;
+    mock_io.field_saved = -1;
 }
 
 int settings_save_one(const char *name, const void *value, size_t val_len) {
@@ -185,6 +247,7 @@ int settings_save_one(const char *name, const void *value, size_t val_len) {
     memcpy(mock_blob, value, val_len);
     mock_blob_len = val_len;
     mock_present = 1;
+    if (mock_save_hook != NULL) mock_save_hook();
     return 0;
 }
 
@@ -197,6 +260,7 @@ int settings_delete(const char *name) {
     mock_present = 0;
     mock_blob_len = 0;
     memset(mock_blob, 0, sizeof(mock_blob));
+    if (mock_delete_hook != NULL) mock_delete_hook();
     return 0;
 }
 #endif
@@ -1011,6 +1075,112 @@ static void test_settings_load_validation(void) {
     CHECK_EQ("load applied scale", scroll_inertia_data_0.active_cfg.scale, 6);
 }
 
+static void test_settings_io_outside_runtime_lock(void) {
+    printf("-- save/reset NVS I/O outside runtime_lock and dirty re-eval\n");
+    struct roba_scroll_runtime_status st = {0};
+    struct roba_scroll_field_info info = {0};
+    struct roba_scroll_field_kv scale6[] = {
+        {ROBA_SCROLL_FIELD_SCALE, 6},
+    };
+
+    /* Write path: the settings hook observes runtime_lock free and is
+     * able to read status/field and edit RAM while "flash" runs. */
+    test_reset_all();
+    CHECK_EQ("prep scale 6", roba_scroll_runtime_set_fields(scale6, 1), 0);
+    mock_save_hook = mock_io_edit_hook;
+    CHECK_EQ("save hook rc", roba_scroll_runtime_save(), 0);
+    mock_save_hook = NULL;
+    CHECK_EQ("save hook lock not held", mock_io.lock_held, 0);
+    CHECK_EQ("save hook get_status rc", mock_io.get_status_rc, 0);
+    CHECK_EQ("save hook has_saved false", mock_io.has_saved, 0);
+    CHECK_EQ("save hook dirty true", mock_io.dirty, 1);
+    CHECK_EQ("save hook get_field rc", mock_io.get_field_rc, 0);
+    CHECK_EQ("save hook field current", mock_io.field_current, 6);
+    CHECK_EQ("save hook field saved default", mock_io.field_saved, P_scale);
+    CHECK_EQ("save hook set_fields rc", mock_io.set_fields_rc, 0);
+    CHECK_EQ("lock free after save",
+             scroll_inertia_data_0.runtime_lock.locked, 0);
+
+    /* Commit uses the pre-I/O snapshot and re-evaluates dirty. */
+    roba_scroll_runtime_get_status(&st);
+    CHECK_EQ("post-save has_saved true", st.has_saved, 1);
+    CHECK_EQ("post-save dirty true from mid-save edit", st.dirty, 1);
+    roba_scroll_runtime_get_field(ROBA_SCROLL_FIELD_SCALE, &info);
+    CHECK_EQ("saved scale is snapshot", info.saved_val, 6);
+    roba_scroll_runtime_get_field(ROBA_SCROLL_FIELD_FRICTION, &info);
+    CHECK_EQ("saved friction is snapshot", info.saved_val, P_friction);
+    CHECK_EQ("active friction keeps mid-save edit", info.current, 260);
+    CHECK_EQ("blob scale is snapshot", blob_read_i32(mock_blob + 4), 6);
+    CHECK_EQ("blob friction is snapshot",
+             blob_read_i32(mock_blob + 4 +
+                           (ROBA_SCROLL_FIELD_FRICTION - 1) * 4),
+             P_friction);
+
+    /* Round-trip mid-I/O edit back to the snapshot clears dirty again. */
+    mock_save_hook = mock_io_edit_roundtrip_hook;
+    CHECK_EQ("roundtrip save rc", roba_scroll_runtime_save(), 0);
+    mock_save_hook = NULL;
+    CHECK_EQ("roundtrip hook lock not held", mock_io.lock_held, 0);
+    CHECK_EQ("roundtrip hook mid edit rc", mock_io.mid_edit_rc, 0);
+    CHECK_EQ("roundtrip hook mid status rc", mock_io.mid_status_rc, 0);
+    CHECK_EQ("roundtrip hook mid-I/O dirty", mock_io.mid_dirty, 1);
+    CHECK_EQ("roundtrip hook set_fields rc", mock_io.set_fields_rc, 0);
+    CHECK_EQ("lock free after roundtrip save",
+             scroll_inertia_data_0.runtime_lock.locked, 0);
+    roba_scroll_runtime_get_status(&st);
+    CHECK_EQ("roundtrip save has_saved", st.has_saved, 1);
+    CHECK_EQ("roundtrip save dirty cleared", st.dirty, 0);
+    roba_scroll_runtime_get_field(ROBA_SCROLL_FIELD_FRICTION, &info);
+    CHECK_EQ("roundtrip active friction snapshot", info.current, 260);
+    CHECK_EQ("roundtrip saved friction", info.saved_val, 260);
+
+    /* Delete path (active == DT defaults): delete runs unlocked and a
+     * mid-delete edit leaves RAM dirty against the default baseline. */
+    test_reset_all();
+    mock_delete_hook = mock_io_edit_hook;
+    CHECK_EQ("defaults delete-save rc", roba_scroll_runtime_save(), 0);
+    mock_delete_hook = NULL;
+    CHECK_EQ("delete hook lock not held", mock_io.lock_held, 0);
+    CHECK_EQ("delete hook get_status rc", mock_io.get_status_rc, 0);
+    CHECK_EQ("delete hook get_field rc", mock_io.get_field_rc, 0);
+    CHECK_EQ("delete hook field current default",
+             mock_io.field_current, P_scale);
+    CHECK_EQ("delete hook set_fields rc", mock_io.set_fields_rc, 0);
+    CHECK_EQ("lock free after delete-save",
+             scroll_inertia_data_0.runtime_lock.locked, 0);
+    roba_scroll_runtime_get_status(&st);
+    CHECK_EQ("delete-save has_saved false", st.has_saved, 0);
+    CHECK_EQ("delete-save dirty true from mid-delete edit", st.dirty, 1);
+    roba_scroll_runtime_get_field(ROBA_SCROLL_FIELD_FRICTION, &info);
+    CHECK_EQ("delete-save saved default", info.saved_val, P_friction);
+    CHECK_EQ("delete-save active edit retained", info.current, 260);
+
+    /* Reset path: delete outside runtime_lock, commit wipes mid-I/O edit. */
+    test_reset_all();
+    CHECK_EQ("reset prep scale 6", roba_scroll_runtime_set_fields(scale6, 1), 0);
+    CHECK_EQ("reset prep save", roba_scroll_runtime_save(), 0);
+    mock_delete_hook = mock_io_edit_hook;
+    CHECK_EQ("reset with hook rc", roba_scroll_runtime_reset(), 0);
+    mock_delete_hook = NULL;
+    CHECK_EQ("reset hook lock not held", mock_io.lock_held, 0);
+    CHECK_EQ("reset hook get_status rc", mock_io.get_status_rc, 0);
+    CHECK_EQ("reset hook has_saved true", mock_io.has_saved, 1);
+    CHECK_EQ("reset hook get_field rc", mock_io.get_field_rc, 0);
+    CHECK_EQ("reset hook field current saved", mock_io.field_current, 6);
+    CHECK_EQ("reset hook set_fields rc", mock_io.set_fields_rc, 0);
+    CHECK_EQ("lock free after reset",
+             scroll_inertia_data_0.runtime_lock.locked, 0);
+    roba_scroll_runtime_get_status(&st);
+    CHECK_EQ("reset has_saved false", st.has_saved, 0);
+    CHECK_EQ("reset dirty false", st.dirty, 0);
+    roba_scroll_runtime_get_field(ROBA_SCROLL_FIELD_FRICTION, &info);
+    CHECK_EQ("reset active friction default", info.current, P_friction);
+    CHECK_EQ("reset saved friction default", info.saved_val, P_friction);
+    CHECK_EQ("reset active scale default",
+             scroll_inertia_data_0.active_cfg.scale, P_scale);
+    CHECK_EQ("reset delete cleared mock", mock_present, 0);
+}
+
 #else /* !CONFIG_SETTINGS */
 
 static void test_settings_unsupported(void) {
@@ -1053,6 +1223,7 @@ int main(void) {
 #if IS_ENABLED(CONFIG_SETTINGS)
     test_save_load_revert_reset_lifecycle();
     test_settings_load_validation();
+    test_settings_io_outside_runtime_lock();
 #else
     test_settings_unsupported();
 #endif

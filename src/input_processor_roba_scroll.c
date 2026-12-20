@@ -1462,6 +1462,18 @@ ZMK_SUBSCRIPTION(roba_scroll, zmk_endpoint_changed);
 
 #define ROBA_SCROLL_SETTINGS_KEY "roba/scroll"
 
+#if IS_ENABLED(CONFIG_SETTINGS)
+/* Serialises NVS flash operations (save/reset) against each other
+ * without holding a processor's runtime_lock across the potentially
+ * long, BLE-synced flash flush.  runtime_lock is only taken briefly to
+ * snapshot RAM state before the I/O and to commit results afterwards. */
+static struct k_mutex roba_scroll_io_lock =
+    Z_MUTEX_INITIALIZER(roba_scroll_io_lock);
+/* Serialisation scratch lives in static storage because it is only
+ * touched while roba_scroll_io_lock is held. */
+static uint8_t roba_scroll_save_blob[ROBA_SCROLL_SETTINGS_BLOB_SIZE];
+#endif
+
 struct roba_scroll_field_desc {
     uint8_t id;
     int32_t min_val;
@@ -1729,30 +1741,46 @@ int roba_scroll_runtime_save(void) {
 #if !IS_ENABLED(CONFIG_SETTINGS)
     return -ENOTSUP;
 #else
+    /* Snapshot under runtime_lock, then release it before touching
+     * flash so input/runtime callers are never blocked by NVS I/O. */
+    struct scroll_inertia_config snapshot;
+    bool delete_only;
     k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    snapshot = data->active_cfg;
+    delete_only = roba_scroll_cfg_equal(&snapshot,
+                                        roba_scroll_runtime_defaults);
+    k_mutex_unlock(&data->runtime_lock);
+
     int rc;
-    if (roba_scroll_cfg_equal(&data->active_cfg,
-                              roba_scroll_runtime_defaults)) {
+    k_mutex_lock(&roba_scroll_io_lock, K_FOREVER);
+    if (delete_only) {
         rc = settings_delete(ROBA_SCROLL_SETTINGS_KEY);
         if (rc == -ENOENT) rc = 0;
-        if (rc == 0) {
+    } else {
+        roba_scroll_serialize(&snapshot, roba_scroll_save_blob);
+        rc = settings_save_one(ROBA_SCROLL_SETTINGS_KEY,
+                               roba_scroll_save_blob,
+                               sizeof roba_scroll_save_blob);
+    }
+    if (rc == 0) {
+        k_mutex_lock(&data->runtime_lock, K_FOREVER);
+        if (delete_only) {
             data->saved_cfg = *roba_scroll_runtime_defaults;
             roba_scroll_recompute_derived(&data->saved_cfg);
             data->has_saved = false;
-            data->dirty = false;
-        }
-    } else {
-        uint8_t blob[ROBA_SCROLL_SETTINGS_BLOB_SIZE];
-        roba_scroll_serialize(&data->active_cfg, blob);
-        rc = settings_save_one(ROBA_SCROLL_SETTINGS_KEY, blob, sizeof blob);
-        if (rc == 0) {
-            data->saved_cfg = data->active_cfg;
+        } else {
+            data->saved_cfg = snapshot;
             data->has_saved = true;
-            data->dirty = false;
         }
+        /* active_cfg may have changed while flash I/O was in flight;
+         * recompute dirty against the newly committed baseline. */
+        data->dirty = !roba_scroll_cfg_equal(&data->active_cfg,
+                                             &data->saved_cfg);
+        k_mutex_unlock(&data->runtime_lock);
+    } else {
+        LOG_WRN("roba/settings: save failed (%d)", rc);
     }
-    if (rc != 0) LOG_WRN("roba/settings: save failed (%d)", rc);
-    k_mutex_unlock(&data->runtime_lock);
+    k_mutex_unlock(&roba_scroll_io_lock);
     return rc;
 #endif
 }
@@ -1776,21 +1804,33 @@ int roba_scroll_runtime_revert(void) {
 int roba_scroll_runtime_reset(void) {
     struct scroll_inertia_data *data = roba_scroll_runtime_target;
     if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
-    k_mutex_lock(&data->runtime_lock, K_FOREVER);
-    int rc = 0;
 #if IS_ENABLED(CONFIG_SETTINGS)
-    rc = settings_delete(ROBA_SCROLL_SETTINGS_KEY);
+    /* Delete the persisted key without holding runtime_lock so other
+     * readers/writers keep running during the flash operation. */
+    k_mutex_lock(&roba_scroll_io_lock, K_FOREVER);
+    int rc = settings_delete(ROBA_SCROLL_SETTINGS_KEY);
     if (rc == -ENOENT) rc = 0;
     if (rc != 0) {
         LOG_WRN("roba/settings: reset delete failed (%d)", rc);
-        k_mutex_unlock(&data->runtime_lock);
+        k_mutex_unlock(&roba_scroll_io_lock);
         return rc;
     }
-#else
-    rc = -ENOTSUP;
-#endif
     struct scroll_inertia_config next = *roba_scroll_runtime_defaults;
     roba_scroll_recompute_derived(&next);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    data->active_cfg = next;
+    data->saved_cfg = next;
+    data->has_saved = false;
+    data->dirty = false;
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    k_mutex_unlock(&roba_scroll_io_lock);
+    return rc;
+#else
+    int rc = -ENOTSUP;
+    struct scroll_inertia_config next = *roba_scroll_runtime_defaults;
+    roba_scroll_recompute_derived(&next);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
     data->active_cfg = next;
     data->saved_cfg = next;
     data->has_saved = false;
@@ -1798,6 +1838,7 @@ int roba_scroll_runtime_reset(void) {
     roba_scroll_apply_reset(data);
     k_mutex_unlock(&data->runtime_lock);
     return rc;
+#endif
 }
 
 #else /* !CONFIG_ROBA_SCROLL_RUNTIME */

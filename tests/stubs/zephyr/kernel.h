@@ -40,6 +40,8 @@ struct k_mutex {
 #define K_FOREVER (-1)
 #define K_NO_WAIT 0
 
+#define Z_MUTEX_INITIALIZER(name) { 0 }
+
 static inline int k_mutex_init(struct k_mutex *mutex) {
     mutex->locked = 0;
     return 0;
