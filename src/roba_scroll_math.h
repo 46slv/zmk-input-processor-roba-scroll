@@ -46,6 +46,14 @@ struct scroll_inertia_config {
     int32_t friction_fp;
     int32_t stop_fp;
 
+    /* Raw (user-facing) values from which the fixed-point fields above
+     * are recomputed by roba_scroll_recompute_derived(). */
+    int32_t start;
+    int32_t fast;
+    int32_t slow;
+    int32_t friction;
+    int32_t stop;
+
     int32_t scale;
     int32_t scale_div;
     int32_t active_low_speed_threshold;

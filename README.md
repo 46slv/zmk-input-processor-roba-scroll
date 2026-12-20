@@ -161,6 +161,36 @@ the vertical center toward negative X (left), so `30` shifts it left by 30
 degrees. This rotates classification boundaries only; output remains on the
 selected HID wheel axis and keeps the existing per-axis scale.
 
+## Runtime Configuration
+
+`include/zmk/roba_scroll_runtime.h` exposes the live tuning API used by a
+transport module (for example a Raw HID command handler):
+
+- `roba_scroll_runtime_get_status()` / `roba_scroll_runtime_get_field()`
+  report ABI version 1, 26 fixed field ids (`ROBA_SCROLL_FIELD_SCALE` = 1
+  through `ROBA_SCROLL_FIELD_SNAP_IDLE_MS` = 26), min/max bounds, current
+  RAM values, DT defaults, and the persisted baseline.
+- `roba_scroll_runtime_set_fields()` validates the whole batch first, applies
+  atomically to RAM only, recomputes derived fixed-point fields, and resets
+  the active gesture/coast/remainder/axis-lock state.  Any invalid id or
+  out-of-range value returns `-EINVAL` with no change.
+- `roba_scroll_runtime_save()` writes the fixed 108-byte little-endian blob
+  `[version=1][field_count=26][reserved=0][int32 values...]` to
+  `settings_save_one("roba/scroll", ...)`; if the current configuration
+  equals the DT defaults it calls `settings_delete("roba/scroll")` instead.
+  Without `CONFIG_SETTINGS` it returns `-ENOTSUP`.
+- `roba_scroll_runtime_revert()` restores the saved baseline (or DT defaults)
+  in RAM; `roba_scroll_runtime_reset()` deletes the stored key and restores
+  DT defaults.
+- On boot, `roba_scroll_settings_set()` validates size, version, reserved
+  bytes, and every field range.  Invalid blobs are warned about and ignored,
+  leaving DT defaults active.
+
+`CONFIG_ROBA_SCROLL_RUNTIME` defaults to `y` and can be disabled to compile
+only `-ENOTSUP` API stubs.  The runtime API targets the first status-okay
+`zmk,input-processor-roba-scroll` DT instance and serialises against the
+input/tick/stop work handlers with a per-instance `k_mutex`.
+
 ## Tests
 
 The host tests require a C11 compiler and Make:
@@ -178,6 +208,13 @@ and `=1` (597 and 632 checks). The integration tests cover release-only coast
 arming, HID sync preservation, gesture/stale timeout at uptime zero, extreme
 and saturated input, opposite-direction output symmetry, and smooth remainder
 reset on idle, direction reversal, layer off, and endpoint change.
+
+Runtime API tests (`tests/test_runtime.c`) run across all four combinations
+of `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING=0/1` and `CONFIG_SETTINGS=0/1`,
+checking field metadata, batch atomicity, derived fixed-point recomputation,
+state reset on apply, Magic Trackpad fit profiles B/C/E switching in the
+processor, and the save/load/revert/reset lifecycle including corrupted-blob
+fallback. CI also reruns the full suite under ASan/UBSan.
 
 ## Hardware Status
 

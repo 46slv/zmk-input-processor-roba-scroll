@@ -9,3 +9,14 @@ config ZMK_INPUT_PROCESSOR_ROBA_SCROLL
       Enable the combined axis-selection and inertial-scroll processor.
       The processor keeps initial gesture deltas while selecting an axis and
       uses the same state and scale for active and coasting output.
+
+config ROBA_SCROLL_RUNTIME
+    bool "Runtime configuration API for the roba scroll processor"
+    depends on ZMK_INPUT_PROCESSOR_ROBA_SCROLL
+    default y
+    help
+      Enable the runtime configuration API (<zmk/roba_scroll_runtime.h>)
+      that validates and atomically applies scroll, inertia, friction and
+      axis-snap settings to RAM.  When CONFIG_SETTINGS is enabled, explicit
+      save/revert/reset operations persist the configuration under
+      "roba/scroll" in Zephyr settings (NVS).

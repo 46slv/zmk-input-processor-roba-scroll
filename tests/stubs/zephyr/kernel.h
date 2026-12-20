@@ -33,6 +33,29 @@ int k_work_schedule(struct k_work_delayable *dwork, int64_t delay_ms);
 int k_work_reschedule(struct k_work_delayable *dwork, int64_t delay_ms);
 int k_work_cancel_delayable(struct k_work_delayable *dwork);
 
+struct k_mutex {
+    int locked;
+};
+
+#define K_FOREVER (-1)
+#define K_NO_WAIT 0
+
+static inline int k_mutex_init(struct k_mutex *mutex) {
+    mutex->locked = 0;
+    return 0;
+}
+
+static inline int k_mutex_lock(struct k_mutex *mutex, int timeout) {
+    (void)timeout;
+    mutex->locked = 1;
+    return 0;
+}
+
+static inline int k_mutex_unlock(struct k_mutex *mutex) {
+    mutex->locked = 0;
+    return 0;
+}
+
 static inline struct k_work_delayable *
 k_work_delayable_from_work(struct k_work *work) {
     return CONTAINER_OF(work, struct k_work_delayable, work);
