@@ -83,18 +83,22 @@ static inline enum roba_axis_direction roba_axis_choose_sector(
     const struct roba_axis_lock_config *config) {
     /* Positive offset rotates the vertical center toward negative X (left).
      * Rotate the retained physical vector into that snap frame. */
-    int64_t horizontal = state->pending_x;
-    int64_t vertical = state->pending_y;
+    /* Keep rotated components scaled by 10000 until after the boundary
+     * comparison. Dividing here truncated both components toward zero and
+     * flipped the chosen axis for small vectors near a sector boundary
+     * (e.g. physical (4,8) at 63.4 degrees selected X instead of Y). */
+    int64_t horizontal = (int64_t)state->pending_x * 10000;
+    int64_t vertical = (int64_t)state->pending_y * 10000;
     if (config->angle_offset_deg != 0) {
         int32_t offset_x2 = (config->angle_offset_deg % 360) * 2;
         int32_t sin_offset = roba_sin_half_deg(offset_x2);
         int32_t cos_offset = roba_sin_half_deg(180 - offset_x2);
         horizontal =
-            ((int64_t)state->pending_x * cos_offset +
-             (int64_t)state->pending_y * sin_offset) / 10000;
+            (int64_t)state->pending_x * cos_offset +
+            (int64_t)state->pending_y * sin_offset;
         vertical =
-            (-(int64_t)state->pending_x * sin_offset +
-             (int64_t)state->pending_y * cos_offset) / 10000;
+            -(int64_t)state->pending_x * sin_offset +
+            (int64_t)state->pending_y * cos_offset;
     }
 
     /* Each vertical direction receives vertical_sector_deg. The remaining
@@ -155,7 +159,14 @@ static inline void roba_axis_start_lock(struct roba_axis_lock_state *state,
                                         int64_t now_ms) {
     state->direction = direction;
     state->lock_events_remaining = config->lock_events;
-    state->lock_expires_at_ms = config->lock_ms > 0 ? now_ms + config->lock_ms : 0;
+    if (config->lock_ms > 0) {
+        state->lock_expires_at_ms =
+            now_ms > INT64_MAX - (int64_t)config->lock_ms
+                ? INT64_MAX
+                : now_ms + config->lock_ms;
+    } else {
+        state->lock_expires_at_ms = 0;
+    }
 }
 
 static inline void roba_axis_accumulate(struct roba_axis_lock_state *state,
@@ -168,7 +179,7 @@ static inline void roba_axis_accumulate(struct roba_axis_lock_state *state,
         state->pending_y = roba_add_sat(state->pending_y, value);
         state->abs_y = roba_add_sat(state->abs_y, roba_abs_sat(value));
     }
-    state->event_count++;
+    if (state->event_count < INT32_MAX) state->event_count++;
 }
 
 static inline void roba_axis_clear_pending(struct roba_axis_lock_state *state) {
@@ -204,6 +215,20 @@ static inline struct roba_axis_lock_result roba_axis_lock_feed(
     state->has_event = true;
 
     if (state->direction != ROBA_AXIS_NONE) {
+        if (value == 0) {
+            /* PMW3610 reports both X and Y on every motion burst, including
+             * a zero-valued non-moving axis.  A zero event is not motion on
+             * the locked axis: it must not clear retained cross-axis input,
+             * consume the event guard, or extend the time guard.  Otherwise
+             * continuous motion on the other axis keeps producing zero events
+             * on the locked axis and the lock can never expire.  Emit a zero
+             * keep-alive on the locked axis so listener sync/timing state is
+             * preserved. */
+            result.action = ROBA_AXIS_OUTPUT;
+            result.direction = state->direction;
+            result.value = 0;
+            return result;
+        }
         if (state->lock_events_remaining > 0) state->lock_events_remaining--;
         if (event_axis == state->direction) {
             roba_axis_clear_pending(state);

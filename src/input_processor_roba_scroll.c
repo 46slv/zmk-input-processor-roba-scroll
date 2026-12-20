@@ -78,10 +78,22 @@
 #include <drivers/input_processor.h>
 #include <zmk/hid.h>
 #include <zmk/endpoints.h>
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+#include <zmk/pointing/resolution_multipliers.h>
+#endif
 #include <zmk/keymap.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/layer_state_changed.h>
 #include <zmk/events/endpoint_changed.h>
+
+#include <stddef.h>
+#include <string.h>
+
+#if IS_ENABLED(CONFIG_SETTINGS)
+#include <zephyr/settings/settings.h>
+#endif
+
+#include <zmk/roba_scroll_runtime.h>
 
 #include "roba_scroll_math.h"
 
@@ -140,6 +152,15 @@ enum event_class {
 struct scroll_inertia_data {
     const struct device *dev;
 
+    /* Active (RAM) and persisted-baseline copies of the DT configuration.
+     * Handlers read active_cfg; the DT struct stays const.  saved_cfg
+     * mirrors the DT defaults while has_saved is false. */
+    struct scroll_inertia_config active_cfg;
+    struct scroll_inertia_config saved_cfg;
+    bool has_saved;
+    bool dirty;
+    struct k_mutex runtime_lock;
+
     enum scroll_state state;
 
     struct roba_axis_lock_state axis_lock;
@@ -196,6 +217,16 @@ struct scroll_inertia_data {
     int32_t accum_x;
     int32_t accum_y;
 
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* Coast emits direct HID reports, bypassing the input listener's
+     * apply_resolution_scaling(). Keep the same resolution-scaled fraction
+     * (1/16 output units) here so active tracking and coast hand off at the
+     * same host-visible speed on hosts that negotiate a resolution
+     * multiplier. */
+    int16_t smooth_rem_x;
+    int16_t smooth_rem_y;
+#endif
+
     int64_t inertia_start_time;
 
     /* Consecutive same-direction events *absorbed* in COASTING (event
@@ -226,6 +257,7 @@ struct scroll_inertia_data {
 
     /* Timestamp of the last event (for gesture-timeout detection) */
     int64_t last_event_time;
+    bool last_event_valid;
 
     /* Set true when leaving COASTING (reverse-flick, cross-axis break,
      * suppress-limit, stale-inertia, or natural decay).  While true,
@@ -273,6 +305,20 @@ struct scroll_inertia_data {
 /* Helpers (Zephyr/ZMK-dependent — pure math lives in the header)      */
 /* ------------------------------------------------------------------ */
 
+/* Runtime configuration targets the first status-okay DT instance. */
+static struct scroll_inertia_data *roba_scroll_runtime_target;
+static const struct scroll_inertia_config *roba_scroll_runtime_defaults;
+
+/* Recompute fixed-point fields from their raw configuration values.
+ * Kept identical to the compile-time DT initialisers. */
+static void roba_scroll_recompute_derived(struct scroll_inertia_config *cfg) {
+    cfg->start_fp = cfg->start * FP_SCALE;
+    cfg->fast_fp = cfg->fast * FP_SCALE;
+    cfg->slow_fp = cfg->slow * FP_SCALE;
+    cfg->friction_fp = (int32_t)((int64_t)cfg->friction * FP_SCALE / 1000);
+    cfg->stop_fp = cfg->stop * FP_SCALE;
+}
+
 /* Returns true if any of the configured swap-modifier bits are held. */
 static inline bool swap_active(const struct scroll_inertia_config *cfg) {
     if (cfg->swap_mod == 0) return false;
@@ -304,12 +350,13 @@ static inline void update_tracked_axis(struct scroll_inertia_data *data,
                                        int32_t *vel, int32_t *peak) {
     int32_t prev_peak = *peak;
     *vel = update_velocity_ema(raw_value, *vel, cfg);
-    data->total_movement += abs32(raw_value);
+    data->total_movement = roba_add_sat(data->total_movement,
+                                        roba_abs_sat(raw_value));
     bool reversed = peak_reversed(*vel, prev_peak);
     *peak = update_peak(*vel, prev_peak, cfg);
     if (reversed) {
         data->decel_count = 0;
-        data->total_movement = abs32(raw_value);
+        data->total_movement = roba_abs_sat(raw_value);
         data->tracking_count = 1;
     }
 }
@@ -338,6 +385,13 @@ static void clear_coasting_fields(struct scroll_inertia_data *data) {
     data->accum_y = 0;
     data->suppress_count = 0;
     data->cross_axis_accumulated = 0;
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* Fractional coast output belongs to the coasting gesture.  Clear it
+     * with the other coast state so a new gesture, a direction reversal,
+     * or a layer/endpoint reset cannot inherit stale resolution residue. */
+    data->smooth_rem_x = 0;
+    data->smooth_rem_y = 0;
+#endif
 }
 
 static void clear_active_output_fields(struct scroll_inertia_data *data) {
@@ -360,6 +414,8 @@ static void to_idle(struct scroll_inertia_data *data) {
      * A to_idle from TRACKING or from IDLE itself means any prior
      * post-coast credit is spent without arming — clear it. */
     data->post_coast = was_coasting;
+    data->last_event_time = 0;
+    data->last_event_valid = false;
     data->state = SS_IDLE;
 }
 
@@ -429,7 +485,7 @@ static void to_coasting(struct scroll_inertia_data *data,
      * the upper speed band so the tail still converges at the unscaled
      * rate. */
     data->commit_permille = (int64_t)data->total_movement * 1000
-                            / (data->total_movement + cfg->move);
+                            / ((int64_t)data->total_movement + cfg->move);
     /* Per-axis taper reference, captured post-clamp so taper starts at
      * 1.0 on each live axis regardless of AXIS_BOTH vs single-axis. */
     data->init_vel_y = abs32(data->vel_y);
@@ -490,7 +546,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
     bool is_y = (event->code == INPUT_REL_WHEEL  && ax != AXIS_X);
     bool is_x = (event->code == INPUT_REL_HWHEEL && ax != AXIS_Y);
 
-    data->tracking_count++;
+    if (data->tracking_count < INT32_MAX) data->tracking_count++;
 
     /* Direction reversal on the tracked axis resets gesture-wide state
      * (decel_count, total_movement, tracking_count) so the old
@@ -527,7 +583,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
      * A flick slowing down in X but steady in Y (or vice versa) is
      * still slowing down overall; single-axis decel checks used to
      * miss those cases. */
-    if (armed) {
+    if (armed && cfg->decel_samples > 0) {
         int32_t cur_magnitude = magnitude(data->vel_x, data->vel_y, cfg);
         bool decelerating = false;
         if (cur_magnitude <
@@ -544,7 +600,7 @@ static bool handle_tracked_in_tracking(struct scroll_inertia_data *data,
         }
 
         if (decelerating) {
-            data->decel_count++;
+            if (data->decel_count < INT32_MAX) data->decel_count++;
             if (data->decel_count >= cfg->decel_samples) {
                 to_coasting(data, cfg);
                 event->value = 0;
@@ -622,7 +678,10 @@ static bool coast_same_dir(struct scroll_inertia_data *data,
                            struct input_event *event,
                            int32_t *axis_vel,
                            int32_t compare_vel) {
-    int32_t event_vel_fp = event->value * FP_SCALE;
+    int64_t event_fp64 = (int64_t)event->value * FP_SCALE;
+    int32_t event_vel_fp = event_fp64 > INT32_MAX ? INT32_MAX
+                         : event_fp64 < INT32_MIN ? INT32_MIN
+                         : (int32_t)event_fp64;
 
     if (abs32(event_vel_fp) > abs32(compare_vel)) {
         *axis_vel = event_vel_fp;
@@ -656,7 +715,7 @@ static bool coast_same_dir(struct scroll_inertia_data *data,
     bool clearly_weaker = abs32(event_vel_fp) < (abs32(compare_vel) >> 1);
     if (coast_age < cfg->handoff_ms || !clearly_weaker) {
         event->value = 0;
-        data->suppress_count++;
+        if (data->suppress_count < INT32_MAX) data->suppress_count++;
         if (data->suppress_count >= cfg->suppress_limit) {
             to_tracking_from_coasting(data);
         }
@@ -761,6 +820,12 @@ static bool handle_tracked_in_coasting_both(struct scroll_inertia_data *data,
     *axis_vel   = 0;
     *axis_peak  = 0;
     *axis_accum = 0;
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    /* The reversed axis starts a new gesture on this axis; drop its
+     * fractional coast output residue with the axis accumulators. */
+    if (is_y) data->smooth_rem_y = 0;
+    else      data->smooth_rem_x = 0;
+#endif
     data->suppress_count = 0;
 
     int32_t other_vel = is_y ? data->vel_x : data->vel_y;
@@ -785,12 +850,13 @@ static void handle_cross_axis(struct scroll_inertia_data *data,
                               const struct scroll_inertia_config *cfg,
                               struct input_event *event) {
     int32_t raw_value = event->value;
-    int32_t cross_mag = abs32(raw_value);
+    int32_t cross_mag = roba_abs_sat(raw_value);
     data->pending_other = raw_value;
     event->value = 0;
 
     if (data->state == SS_COASTING) {
-        data->cross_axis_accumulated += cross_mag;
+        data->cross_axis_accumulated =
+            roba_add_sat(data->cross_axis_accumulated, cross_mag);
         if (data->cross_axis_accumulated >= cfg->move) {
             /* Vigorous cross-axis rolling — user is driving the
              * untracked axis.  Drop the silent coast so they regain
@@ -819,12 +885,12 @@ static void handle_cross_axis(struct scroll_inertia_data *data,
         *vel_cross  = update_velocity_ema(raw_value, *vel_cross, cfg);
         *peak_cross = update_peak(*vel_cross, *peak_cross, cfg);
 
-        data->tracking_count++;
+        if (data->tracking_count < INT32_MAX) data->tracking_count++;
         /* total_movement receives the raw cross-axis magnitude.  The
          * tracked-axis handler now feeds EMA/peak/total from raw
          * (unmerged) values too, so no double-counting: each event
          * contributes its own |delta| exactly once. */
-        data->total_movement += cross_mag;
+        data->total_movement = roba_add_sat(data->total_movement, cross_mag);
 
         k_work_reschedule(&data->stop_detect_work,
                           K_MSEC(cfg->release_ms));
@@ -845,7 +911,7 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
                                    int64_t now) {
     /* Gesture timeout: long silence means the next event is a brand
      * new gesture.  Applies in any state. */
-    if (data->last_event_time > 0 &&
+    if (data->last_event_valid &&
         now - data->last_event_time > cfg->gesture_timeout_ms) {
         return true;
     }
@@ -853,8 +919,8 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
     /* Stale-inertia: inertia is scheduled but the event stream has
      * paused long enough that the coast is no longer "live".  Only
      * meaningful in COASTING. */
-    int32_t tick_ms = safe_tick_ms(cfg->tick_ms);
-    if (data->state == SS_COASTING && data->last_event_time > 0 &&
+    int64_t tick_ms = safe_tick_ms(cfg->tick_ms);
+    if (data->state == SS_COASTING && data->last_event_valid &&
         now - data->last_event_time > tick_ms * 2) {
         return true;
     }
@@ -865,15 +931,19 @@ static bool should_reset_on_timeout(struct scroll_inertia_data *data,
 static bool filter_and_retain_axis(struct scroll_inertia_data *data,
                                    const struct scroll_inertia_config *cfg,
                                    struct input_event *event,
-                                   int64_t now) {
+                                   int64_t now,
+                                   int32_t *tracked_raw_value) {
+    *tracked_raw_value = event->value;
     if (event->type != INPUT_EV_REL ||
         (event->code != INPUT_REL_WHEEL && event->code != INPUT_REL_HWHEEL)) {
         return true;
     }
 
+    int32_t event_raw = event->value;
     enum roba_axis_direction event_axis = event->code == INPUT_REL_HWHEEL
         ? ROBA_AXIS_X
         : ROBA_AXIS_Y;
+    enum roba_axis_direction prev_direction = data->axis_lock.direction;
     struct roba_axis_lock_config axis_cfg = cfg->axis_lock;
     if (unlock_active(cfg)) axis_cfg.mode = 1;
     bool free_mode = axis_cfg.mode == 1;
@@ -882,21 +952,41 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         roba_axis_lock_reset(&data->axis_lock);
         clear_active_output_fields(data);
         data->axis_free_active = free_mode;
+        prev_direction = data->axis_lock.direction;
     }
     struct roba_axis_lock_result result = roba_axis_lock_feed(
         &data->axis_lock, &axis_cfg, event_axis, event->value, now);
 
     if (result.action == ROBA_AXIS_WAIT) {
         event->value = 0;
-        event->sync = false;
+        /* Keep event->sync intact. A WAIT event only zeroes this event's
+         * delta; if the other axis event from the same report already
+         * passed (e.g. X while the lock is on the X axis, with the driver's
+         * Y=0 event arriving second with sync=true), clearing sync here
+         * drops the pending HID report for that earlier event. */
         return false;
     }
 
+    bool switched_locked = false;
+    int32_t raw_delta = 0;
     if (result.direction_changed && !free_mode) {
         /* A new selected axis is a new gesture. Cancel a previous coast and
          * clear the old axis velocity before feeding the retained delta. */
         to_idle(data);
         clear_active_output_fields(data);
+        if (prev_direction != ROBA_AXIS_NONE && result.direction != prev_direction) {
+            /* Lock expiry flushed the retained cross-axis movement as one
+             * event. Track velocity from this event's own per-report delta,
+             * not the whole retained burst, or the spike looks like a huge
+             * sudden deceleration and arms a false coast. The output value
+             * still carries the full retained distance. */
+            switched_locked = true;
+            raw_delta = event_raw;
+            if ((result.direction == ROBA_AXIS_X && cfg->invert_x) ||
+                (result.direction == ROBA_AXIS_Y && cfg->invert_y)) {
+                raw_delta = raw_delta == INT32_MIN ? INT32_MAX : -raw_delta;
+            }
+        }
     }
 
     event->code = result.direction == ROBA_AXIS_X
@@ -907,6 +997,7 @@ static bool filter_and_retain_axis(struct scroll_inertia_data *data,
         (result.direction == ROBA_AXIS_Y && cfg->invert_y)) {
         event->value = event->value == INT32_MIN ? INT32_MAX : -event->value;
     }
+    *tracked_raw_value = switched_locked ? raw_delta : event->value;
     return true;
 }
 
@@ -927,11 +1018,8 @@ static int32_t scale_active_event(struct scroll_inertia_data *data,
 /* Delayed-work handlers                                               */
 /* ------------------------------------------------------------------ */
 
-static void inertia_tick_handler(struct k_work *work) {
-    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-    struct scroll_inertia_data *data =
-        CONTAINER_OF(dwork, struct scroll_inertia_data, inertia_tick_work);
-    const struct scroll_inertia_config *cfg = data->dev->config;
+static void inertia_tick_handler_locked(struct scroll_inertia_data *data) {
+    const struct scroll_inertia_config *cfg = &data->active_cfg;
 
     if (data->state != SS_COASTING) {
         return;
@@ -1007,6 +1095,18 @@ static void inertia_tick_handler(struct k_work *work) {
             out_x = emit_y;
             out_y = emit_x;
         }
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+        struct zmk_pointing_resolution_multipliers mult =
+            zmk_pointing_resolution_multipliers_get_current_profile();
+        out_y = roba_resolution_scale(out_y, &data->smooth_rem_y, mult.wheel);
+        out_x = roba_resolution_scale(out_x, &data->smooth_rem_x, mult.hor_wheel);
+        if (out_x == 0 && out_y == 0) {
+            /* Keep fractional residue for the next tick; nothing to send. */
+            k_work_schedule(&data->inertia_tick_work,
+                            K_MSEC(safe_tick_ms(cfg->tick_ms)));
+            return;
+        }
+#endif
         zmk_hid_mouse_movement_set(0, 0);
         zmk_hid_mouse_scroll_set(out_x, out_y);
         /* ZMK renamed zmk_endpoints_send_mouse_report (plural) to
@@ -1026,11 +1126,17 @@ static void inertia_tick_handler(struct k_work *work) {
                     K_MSEC(safe_tick_ms(cfg->tick_ms)));
 }
 
-static void stop_detect_handler(struct k_work *work) {
+static void inertia_tick_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct scroll_inertia_data *data =
-        CONTAINER_OF(dwork, struct scroll_inertia_data, stop_detect_work);
-    const struct scroll_inertia_config *cfg = data->dev->config;
+        CONTAINER_OF(dwork, struct scroll_inertia_data, inertia_tick_work);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    inertia_tick_handler_locked(data);
+    k_mutex_unlock(&data->runtime_lock);
+}
+
+static void stop_detect_handler_locked(struct scroll_inertia_data *data) {
+    const struct scroll_inertia_config *cfg = &data->active_cfg;
 
     /* stop_detect only runs as a TRACKING → {COASTING | IDLE} bridge;
      * if we somehow fire while coasting or idle, noop. */
@@ -1058,19 +1164,26 @@ static void stop_detect_handler(struct k_work *work) {
     }
 }
 
+static void stop_detect_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct scroll_inertia_data *data =
+        CONTAINER_OF(dwork, struct scroll_inertia_data, stop_detect_work);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    stop_detect_handler_locked(data);
+    k_mutex_unlock(&data->runtime_lock);
+}
+
 /* ------------------------------------------------------------------ */
 /* Input processor callback                                            */
 /* ------------------------------------------------------------------ */
 
-static int scroll_inertia_handle_event(const struct device *dev,
-                                       struct input_event *event,
-                                       uint32_t param1, uint32_t param2,
-                                       struct zmk_input_processor_state *state) {
-    struct scroll_inertia_data *data = dev->data;
-    const struct scroll_inertia_config *cfg = dev->config;
+static int scroll_inertia_handle_event_locked(struct scroll_inertia_data *data,
+                                              struct input_event *event) {
+    const struct scroll_inertia_config *cfg = &data->active_cfg;
 
     int64_t now = k_uptime_get();
-    if (!filter_and_retain_axis(data, cfg, event, now)) {
+    int32_t filtered_value = event->value;
+    if (!filter_and_retain_axis(data, cfg, event, now, &filtered_value)) {
         return ZMK_INPUT_PROC_STOP;
     }
 
@@ -1087,6 +1200,7 @@ static int scroll_inertia_handle_event(const struct device *dev,
         to_idle(data);
     }
     data->last_event_time = now;
+    data->last_event_valid = true;
 
     /* Cross-axis events are self-contained: they don't enter the state
      * machine dispatch (they're buffered/counted and early-returned). */
@@ -1105,7 +1219,7 @@ static int scroll_inertia_handle_event(const struct device *dev,
      * because that's what flows downstream as the direct scroll
      * output and what the COASTING absorb/bump logic compares
      * against the inertia velocity. */
-    int32_t raw_value = event->value;
+    int32_t raw_value = filtered_value;
 
     /* Apply pending cross-axis magnitude merge if we're in a
      * single-axis mode and the previous event stashed a value.
@@ -1160,17 +1274,45 @@ static int scroll_inertia_handle_event(const struct device *dev,
     return ZMK_INPUT_PROC_CONTINUE;
 }
 
+static int scroll_inertia_handle_event(const struct device *dev,
+                                       struct input_event *event,
+                                       uint32_t param1, uint32_t param2,
+                                       struct zmk_input_processor_state *state) {
+    (void)param1;
+    (void)param2;
+    (void)state;
+    struct scroll_inertia_data *data = dev->data;
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    int rc = scroll_inertia_handle_event_locked(data, event);
+    k_mutex_unlock(&data->runtime_lock);
+    return rc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Device boilerplate                                                  */
 /* ------------------------------------------------------------------ */
 
 static int scroll_inertia_init(const struct device *dev) {
     struct scroll_inertia_data *data = dev->data;
+    const struct scroll_inertia_config *cfg = dev->config;
+    k_mutex_init(&data->runtime_lock);
     data->dev = dev;
+    data->active_cfg = *cfg;
+    data->saved_cfg = *cfg;
+    roba_scroll_recompute_derived(&data->active_cfg);
+    roba_scroll_recompute_derived(&data->saved_cfg);
+    data->has_saved = false;
+    data->dirty = false;
+    if (roba_scroll_runtime_target == NULL) {
+        roba_scroll_runtime_target = data;
+        roba_scroll_runtime_defaults = cfg;
+    }
     data->state = SS_IDLE;
     roba_axis_lock_reset(&data->axis_lock);
     data->axis_free_active = false;
     clear_active_output_fields(data);
+    data->last_event_time = 0;
+    data->last_event_valid = false;
     k_work_init_delayable(&data->stop_detect_work, stop_detect_handler);
     k_work_init_delayable(&data->inertia_tick_work, inertia_tick_handler);
     return 0;
@@ -1186,15 +1328,20 @@ static struct zmk_input_processor_driver_api scroll_inertia_driver_api = {
         .gain       = DT_INST_PROP(n, gain),                                  \
         .blend      = DT_INST_PROP(n, blend),                                 \
         .start_fp   = DT_INST_PROP(n, start) * FP_SCALE,                      \
+        .start      = DT_INST_PROP(n, start),                                 \
         .move       = DT_INST_PROP(n, move),                                  \
         .release_ms = DT_INST_PROP(n, release),                               \
         .fast_fp    = DT_INST_PROP(n, fast) * FP_SCALE,                       \
+        .fast       = DT_INST_PROP(n, fast),                                  \
         .decay_fast = DT_INST_PROP(n, decay_fast),                            \
         .decay_slow = DT_INST_PROP(n, decay_slow),                            \
         .slow_fp    = DT_INST_PROP(n, slow) * FP_SCALE,                       \
+        .slow       = DT_INST_PROP(n, slow),                                  \
         .decay_tail = DT_INST_PROP(n, decay_tail),                            \
         .friction_fp = DT_INST_PROP(n, friction) * FP_SCALE / 1000,           \
+        .friction   = DT_INST_PROP(n, friction),                              \
         .stop_fp    = DT_INST_PROP(n, stop) * FP_SCALE,                       \
+        .stop       = DT_INST_PROP(n, stop),                                  \
         .scale      = DT_INST_PROP(n, scale),                                 \
         .scale_div  = DT_INST_PROP(n, scale_div),                             \
         .active_low_speed_threshold =                                         \
@@ -1273,18 +1420,22 @@ DT_INST_FOREACH_STATUS_OKAY(SCROLL_INERTIA_INST)
  * the per-instance state — no extra locking needed beyond the
  * concurrency model documented at the top of the file. */
 #define SCROLL_INERTIA_LAYER_OFF_RESET(n)                                     \
-    if (scroll_inertia_config_##n.layer == ev->layer) {                       \
+    if (scroll_inertia_data_##n.active_cfg.layer == ev->layer) {              \
+        k_mutex_lock(&scroll_inertia_data_##n.runtime_lock, K_FOREVER);       \
         to_idle(&scroll_inertia_data_##n);                                    \
         roba_axis_lock_reset(&scroll_inertia_data_##n.axis_lock);             \
         scroll_inertia_data_##n.axis_free_active = false;                     \
         clear_active_output_fields(&scroll_inertia_data_##n);                 \
+        k_mutex_unlock(&scroll_inertia_data_##n.runtime_lock);                \
     }
 
 #define ROBA_SCROLL_RESET_ALL(n)                                              \
+    k_mutex_lock(&scroll_inertia_data_##n.runtime_lock, K_FOREVER);           \
     to_idle(&scroll_inertia_data_##n);                                        \
     roba_axis_lock_reset(&scroll_inertia_data_##n.axis_lock);                 \
     scroll_inertia_data_##n.axis_free_active = false;                         \
-    clear_active_output_fields(&scroll_inertia_data_##n);
+    clear_active_output_fields(&scroll_inertia_data_##n);                     \
+    k_mutex_unlock(&scroll_inertia_data_##n.runtime_lock);
 
 static int scroll_inertia_layer_cb(const zmk_event_t *eh) {
     const struct zmk_layer_state_changed *ev = as_zmk_layer_state_changed(eh);
@@ -1302,3 +1453,417 @@ static int scroll_inertia_layer_cb(const zmk_event_t *eh) {
 ZMK_LISTENER(roba_scroll, scroll_inertia_layer_cb);
 ZMK_SUBSCRIPTION(roba_scroll, zmk_layer_state_changed);
 ZMK_SUBSCRIPTION(roba_scroll, zmk_endpoint_changed);
+
+/* ------------------------------------------------------------------ */
+/* Runtime configuration API and NVS persistence                       */
+/* ------------------------------------------------------------------ */
+
+#if IS_ENABLED(CONFIG_ROBA_SCROLL_RUNTIME)
+
+#define ROBA_SCROLL_SETTINGS_KEY "roba/scroll"
+
+#if IS_ENABLED(CONFIG_SETTINGS)
+/* Serialises NVS flash operations (save/reset) against each other
+ * without holding a processor's runtime_lock across the potentially
+ * long, BLE-synced flash flush.  runtime_lock is only taken briefly to
+ * snapshot RAM state before the I/O and to commit results afterwards. */
+static struct k_mutex roba_scroll_io_lock =
+    Z_MUTEX_INITIALIZER(roba_scroll_io_lock);
+/* Serialisation scratch lives in static storage because it is only
+ * touched while roba_scroll_io_lock is held. */
+static uint8_t roba_scroll_save_blob[ROBA_SCROLL_SETTINGS_BLOB_SIZE];
+#endif
+
+struct roba_scroll_field_desc {
+    uint8_t id;
+    int32_t min_val;
+    int32_t max_val;
+    uint32_t offset;
+};
+
+#define ROBA_CFG_OFFSET(member) \
+    ((uint32_t)offsetof(struct scroll_inertia_config, member))
+#define ROBA_AXIS_OFFSET(member) \
+    ((uint32_t)(offsetof(struct scroll_inertia_config, axis_lock) + \
+                offsetof(struct roba_axis_lock_config, member)))
+
+static const struct roba_scroll_field_desc roba_scroll_fields[ROBA_SCROLL_FIELD_COUNT] = {
+    [ROBA_SCROLL_FIELD_SCALE - 1] = {
+        ROBA_SCROLL_FIELD_SCALE, 1, 1000, ROBA_CFG_OFFSET(scale) },
+    [ROBA_SCROLL_FIELD_SCALE_DIV - 1] = {
+        ROBA_SCROLL_FIELD_SCALE_DIV, 1, 1000, ROBA_CFG_OFFSET(scale_div) },
+    [ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_THRESHOLD - 1] = {
+        ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_THRESHOLD, 0, 500,
+        ROBA_CFG_OFFSET(active_low_speed_threshold) },
+    [ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_BOOST - 1] = {
+        ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_BOOST, 0, 1000,
+        ROBA_CFG_OFFSET(active_low_speed_boost) },
+    [ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_EAGER - 1] = {
+        ROBA_SCROLL_FIELD_ACTIVE_LOW_SPEED_EAGER, 0, 1000,
+        ROBA_CFG_OFFSET(active_low_speed_eager) },
+    [ROBA_SCROLL_FIELD_GAIN - 1] = {
+        ROBA_SCROLL_FIELD_GAIN, 0, 1000, ROBA_CFG_OFFSET(gain) },
+    [ROBA_SCROLL_FIELD_BLEND - 1] = {
+        ROBA_SCROLL_FIELD_BLEND, 0, 1000, ROBA_CFG_OFFSET(blend) },
+    [ROBA_SCROLL_FIELD_START - 1] = {
+        ROBA_SCROLL_FIELD_START, 1, 500, ROBA_CFG_OFFSET(start) },
+    [ROBA_SCROLL_FIELD_MOVE - 1] = {
+        ROBA_SCROLL_FIELD_MOVE, 0, 1000, ROBA_CFG_OFFSET(move) },
+    [ROBA_SCROLL_FIELD_MIN_EVENTS - 1] = {
+        ROBA_SCROLL_FIELD_MIN_EVENTS, 1, 20, ROBA_CFG_OFFSET(min_events) },
+    [ROBA_SCROLL_FIELD_DECEL_SAMPLES - 1] = {
+        ROBA_SCROLL_FIELD_DECEL_SAMPLES, 0, 20, ROBA_CFG_OFFSET(decel_samples) },
+    [ROBA_SCROLL_FIELD_DECEL_RATIO - 1] = {
+        ROBA_SCROLL_FIELD_DECEL_RATIO, 100, 999, ROBA_CFG_OFFSET(decel_ratio) },
+    [ROBA_SCROLL_FIELD_RELEASE_MS - 1] = {
+        ROBA_SCROLL_FIELD_RELEASE_MS, 4, 500, ROBA_CFG_OFFSET(release_ms) },
+    [ROBA_SCROLL_FIELD_FAST - 1] = {
+        ROBA_SCROLL_FIELD_FAST, 0, 500, ROBA_CFG_OFFSET(fast) },
+    [ROBA_SCROLL_FIELD_SLOW - 1] = {
+        ROBA_SCROLL_FIELD_SLOW, 0, 500, ROBA_CFG_OFFSET(slow) },
+    [ROBA_SCROLL_FIELD_DECAY_FAST - 1] = {
+        ROBA_SCROLL_FIELD_DECAY_FAST, 1, 999, ROBA_CFG_OFFSET(decay_fast) },
+    [ROBA_SCROLL_FIELD_DECAY_SLOW - 1] = {
+        ROBA_SCROLL_FIELD_DECAY_SLOW, 1, 999, ROBA_CFG_OFFSET(decay_slow) },
+    [ROBA_SCROLL_FIELD_DECAY_TAIL - 1] = {
+        ROBA_SCROLL_FIELD_DECAY_TAIL, 1, 999, ROBA_CFG_OFFSET(decay_tail) },
+    [ROBA_SCROLL_FIELD_FRICTION - 1] = {
+        ROBA_SCROLL_FIELD_FRICTION, 0, 5000, ROBA_CFG_OFFSET(friction) },
+    [ROBA_SCROLL_FIELD_STOP - 1] = {
+        ROBA_SCROLL_FIELD_STOP, 0, 200, ROBA_CFG_OFFSET(stop) },
+    [ROBA_SCROLL_FIELD_PEAK_DECAY - 1] = {
+        ROBA_SCROLL_FIELD_PEAK_DECAY, 1, 1000, ROBA_CFG_OFFSET(peak_decay) },
+    [ROBA_SCROLL_FIELD_AXIS_MODE - 1] = {
+        ROBA_SCROLL_FIELD_AXIS_MODE, 0, 1, ROBA_AXIS_OFFSET(mode) },
+    [ROBA_SCROLL_FIELD_SNAP_VERTICAL_SECTOR_DEG - 1] = {
+        ROBA_SCROLL_FIELD_SNAP_VERTICAL_SECTOR_DEG, 1, 179,
+        ROBA_AXIS_OFFSET(vertical_sector_deg) },
+    [ROBA_SCROLL_FIELD_SNAP_ANGLE_OFFSET_DEG - 1] = {
+        ROBA_SCROLL_FIELD_SNAP_ANGLE_OFFSET_DEG, -180, 180,
+        ROBA_AXIS_OFFSET(angle_offset_deg) },
+    [ROBA_SCROLL_FIELD_SNAP_LOCK_MS - 1] = {
+        ROBA_SCROLL_FIELD_SNAP_LOCK_MS, 0, 2000, ROBA_AXIS_OFFSET(lock_ms) },
+    [ROBA_SCROLL_FIELD_SNAP_IDLE_MS - 1] = {
+        ROBA_SCROLL_FIELD_SNAP_IDLE_MS, 0, 2000, ROBA_AXIS_OFFSET(idle_reset_ms) },
+};
+
+static const struct roba_scroll_field_desc *
+roba_scroll_field_desc_of(uint8_t field_id) {
+    if (field_id < 1 || field_id > ROBA_SCROLL_FIELD_COUNT) return NULL;
+    return &roba_scroll_fields[field_id - 1];
+}
+
+static int32_t roba_scroll_cfg_get(const struct scroll_inertia_config *cfg,
+                                   const struct roba_scroll_field_desc *desc) {
+    int32_t value;
+    memcpy(&value, (const char *)cfg + desc->offset, sizeof value);
+    return value;
+}
+
+static void roba_scroll_cfg_set(struct scroll_inertia_config *cfg,
+                                const struct roba_scroll_field_desc *desc,
+                                int32_t value) {
+    memcpy((char *)cfg + desc->offset, &value, sizeof value);
+}
+
+static bool roba_scroll_cfg_equal(const struct scroll_inertia_config *a,
+                                  const struct scroll_inertia_config *b) {
+    return memcmp(a, b, sizeof(*a)) == 0;
+}
+
+static void roba_scroll_apply_reset(struct scroll_inertia_data *data) {
+    to_idle(data);
+    clear_active_output_fields(data);
+    roba_axis_lock_reset(&data->axis_lock);
+    data->axis_free_active = false;
+}
+
+#if IS_ENABLED(CONFIG_SETTINGS)
+static void roba_scroll_put_u32_le(uint8_t *dst, uint32_t value) {
+    dst[0] = (uint8_t)(value & 0xFFu);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((value >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((value >> 24) & 0xFFu);
+}
+
+static uint32_t roba_scroll_get_u32_le(const uint8_t *src) {
+    return (uint32_t)src[0] |
+           ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) |
+           ((uint32_t)src[3] << 24);
+}
+
+static void roba_scroll_serialize(const struct scroll_inertia_config *cfg,
+                                  uint8_t *blob) {
+    blob[0] = (uint8_t)ROBA_SCROLL_SETTINGS_VERSION;
+    blob[1] = (uint8_t)ROBA_SCROLL_FIELD_COUNT;
+    blob[2] = 0;
+    blob[3] = 0;
+    for (uint8_t id = 1; id <= ROBA_SCROLL_FIELD_COUNT; id++) {
+        const struct roba_scroll_field_desc *desc = &roba_scroll_fields[id - 1];
+        roba_scroll_put_u32_le(blob + 4 + (size_t)(id - 1) * 4,
+                               (uint32_t)roba_scroll_cfg_get(cfg, desc));
+    }
+}
+
+static bool roba_scroll_deserialize(const uint8_t *blob,
+                                    const struct scroll_inertia_config *base,
+                                    struct scroll_inertia_config *out) {
+    if (blob[0] != ROBA_SCROLL_SETTINGS_VERSION ||
+        blob[1] != ROBA_SCROLL_FIELD_COUNT ||
+        blob[2] != 0 || blob[3] != 0) {
+        return false;
+    }
+    struct scroll_inertia_config next = *base;
+    for (uint8_t id = 1; id <= ROBA_SCROLL_FIELD_COUNT; id++) {
+        const struct roba_scroll_field_desc *desc = &roba_scroll_fields[id - 1];
+        int32_t value = (int32_t)roba_scroll_get_u32_le(
+            blob + 4 + (size_t)(id - 1) * 4);
+        if (value < desc->min_val || value > desc->max_val) return false;
+        roba_scroll_cfg_set(&next, desc, value);
+    }
+    roba_scroll_recompute_derived(&next);
+    *out = next;
+    return true;
+}
+
+static int roba_scroll_settings_set(const char *key, size_t len,
+                                    settings_read_cb read_cb, void *cb_arg) {
+    /* The static handler covers exactly "roba/scroll"; any subkey is
+     * not ours. */
+    if (key != NULL && key[0] != '\0') return -ENOENT;
+
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) {
+        LOG_WRN("roba/settings: no runtime target, ignoring stored config");
+        return 0;
+    }
+    if (len != ROBA_SCROLL_SETTINGS_BLOB_SIZE) {
+        LOG_WRN("roba/settings: size %u != %u, using DT defaults",
+                (unsigned)len, (unsigned)ROBA_SCROLL_SETTINGS_BLOB_SIZE);
+        return 0;
+    }
+    uint8_t blob[ROBA_SCROLL_SETTINGS_BLOB_SIZE];
+    ssize_t read = read_cb(cb_arg, blob, sizeof blob);
+    if (read != (ssize_t)sizeof blob) {
+        LOG_WRN("roba/settings: short read (%d), using DT defaults", (int)read);
+        return 0;
+    }
+    struct scroll_inertia_config next;
+    if (!roba_scroll_deserialize(blob, roba_scroll_runtime_defaults, &next)) {
+        LOG_WRN("roba/settings: invalid blob, using DT defaults");
+        return 0;
+    }
+
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    data->active_cfg = next;
+    data->saved_cfg = next;
+    data->has_saved = true;
+    data->dirty = false;
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    return 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(roba_scroll, "roba/scroll", NULL,
+                               roba_scroll_settings_set, NULL, NULL);
+#endif /* IS_ENABLED(CONFIG_SETTINGS) */
+
+int roba_scroll_runtime_get_status(struct roba_scroll_runtime_status *out) {
+    if (out == NULL) return -EINVAL;
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL) return -ENODEV;
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    out->abi_version = ROBA_SCROLL_RUNTIME_ABI_VERSION;
+    out->field_count = ROBA_SCROLL_FIELD_COUNT;
+    out->has_saved = data->has_saved;
+    out->dirty = data->dirty;
+    out->settings_supported = IS_ENABLED(CONFIG_SETTINGS) ? true : false;
+    k_mutex_unlock(&data->runtime_lock);
+    return 0;
+}
+
+int roba_scroll_runtime_get_field(uint8_t field_id,
+                                  struct roba_scroll_field_info *out) {
+    if (out == NULL) return -EINVAL;
+    const struct roba_scroll_field_desc *desc =
+        roba_scroll_field_desc_of(field_id);
+    if (desc == NULL) return -EINVAL;
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    out->id = desc->id;
+    out->min_val = desc->min_val;
+    out->max_val = desc->max_val;
+    out->current = roba_scroll_cfg_get(&data->active_cfg, desc);
+    out->default_val = roba_scroll_cfg_get(roba_scroll_runtime_defaults, desc);
+    out->saved_val = roba_scroll_cfg_get(&data->saved_cfg, desc);
+    k_mutex_unlock(&data->runtime_lock);
+    return 0;
+}
+
+int roba_scroll_runtime_set_fields(const struct roba_scroll_field_kv *pairs,
+                                   size_t count) {
+    if (count > 0 && pairs == NULL) return -EINVAL;
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
+
+    /* Validate every pair before touching any state. */
+    for (size_t i = 0; i < count; i++) {
+        const struct roba_scroll_field_desc *desc =
+            roba_scroll_field_desc_of(pairs[i].id);
+        if (desc == NULL) return -EINVAL;
+        if (pairs[i].value < desc->min_val ||
+            pairs[i].value > desc->max_val) {
+            return -EINVAL;
+        }
+    }
+    if (count == 0) return 0;
+
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    struct scroll_inertia_config next = data->active_cfg;
+    for (size_t i = 0; i < count; i++) {
+        const struct roba_scroll_field_desc *desc =
+            roba_scroll_field_desc_of(pairs[i].id);
+        roba_scroll_cfg_set(&next, desc, pairs[i].value);
+    }
+    roba_scroll_recompute_derived(&next);
+    data->active_cfg = next;
+    data->dirty = !roba_scroll_cfg_equal(&data->active_cfg, &data->saved_cfg);
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    return 0;
+}
+
+int roba_scroll_runtime_save(void) {
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
+#if !IS_ENABLED(CONFIG_SETTINGS)
+    return -ENOTSUP;
+#else
+    /* Snapshot under runtime_lock, then release it before touching
+     * flash so input/runtime callers are never blocked by NVS I/O. */
+    struct scroll_inertia_config snapshot;
+    bool delete_only;
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    snapshot = data->active_cfg;
+    delete_only = roba_scroll_cfg_equal(&snapshot,
+                                        roba_scroll_runtime_defaults);
+    k_mutex_unlock(&data->runtime_lock);
+
+    int rc;
+    k_mutex_lock(&roba_scroll_io_lock, K_FOREVER);
+    if (delete_only) {
+        rc = settings_delete(ROBA_SCROLL_SETTINGS_KEY);
+        if (rc == -ENOENT) rc = 0;
+    } else {
+        roba_scroll_serialize(&snapshot, roba_scroll_save_blob);
+        rc = settings_save_one(ROBA_SCROLL_SETTINGS_KEY,
+                               roba_scroll_save_blob,
+                               sizeof roba_scroll_save_blob);
+    }
+    if (rc == 0) {
+        k_mutex_lock(&data->runtime_lock, K_FOREVER);
+        if (delete_only) {
+            data->saved_cfg = *roba_scroll_runtime_defaults;
+            roba_scroll_recompute_derived(&data->saved_cfg);
+            data->has_saved = false;
+        } else {
+            data->saved_cfg = snapshot;
+            data->has_saved = true;
+        }
+        /* active_cfg may have changed while flash I/O was in flight;
+         * recompute dirty against the newly committed baseline. */
+        data->dirty = !roba_scroll_cfg_equal(&data->active_cfg,
+                                             &data->saved_cfg);
+        k_mutex_unlock(&data->runtime_lock);
+    } else {
+        LOG_WRN("roba/settings: save failed (%d)", rc);
+    }
+    k_mutex_unlock(&roba_scroll_io_lock);
+    return rc;
+#endif
+}
+
+int roba_scroll_runtime_revert(void) {
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    const struct scroll_inertia_config *source = data->has_saved
+        ? &data->saved_cfg : roba_scroll_runtime_defaults;
+    struct scroll_inertia_config next = *source;
+    roba_scroll_recompute_derived(&next);
+    if (!data->has_saved) data->saved_cfg = next;
+    data->active_cfg = next;
+    data->dirty = !roba_scroll_cfg_equal(&data->active_cfg, &data->saved_cfg);
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    return 0;
+}
+
+int roba_scroll_runtime_reset(void) {
+    struct scroll_inertia_data *data = roba_scroll_runtime_target;
+    if (data == NULL || roba_scroll_runtime_defaults == NULL) return -ENODEV;
+#if IS_ENABLED(CONFIG_SETTINGS)
+    /* Delete the persisted key without holding runtime_lock so other
+     * readers/writers keep running during the flash operation. */
+    k_mutex_lock(&roba_scroll_io_lock, K_FOREVER);
+    int rc = settings_delete(ROBA_SCROLL_SETTINGS_KEY);
+    if (rc == -ENOENT) rc = 0;
+    if (rc != 0) {
+        LOG_WRN("roba/settings: reset delete failed (%d)", rc);
+        k_mutex_unlock(&roba_scroll_io_lock);
+        return rc;
+    }
+    struct scroll_inertia_config next = *roba_scroll_runtime_defaults;
+    roba_scroll_recompute_derived(&next);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    data->active_cfg = next;
+    data->saved_cfg = next;
+    data->has_saved = false;
+    data->dirty = false;
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    k_mutex_unlock(&roba_scroll_io_lock);
+    return rc;
+#else
+    int rc = -ENOTSUP;
+    struct scroll_inertia_config next = *roba_scroll_runtime_defaults;
+    roba_scroll_recompute_derived(&next);
+    k_mutex_lock(&data->runtime_lock, K_FOREVER);
+    data->active_cfg = next;
+    data->saved_cfg = next;
+    data->has_saved = false;
+    data->dirty = false;
+    roba_scroll_apply_reset(data);
+    k_mutex_unlock(&data->runtime_lock);
+    return rc;
+#endif
+}
+
+#else /* !CONFIG_ROBA_SCROLL_RUNTIME */
+
+int roba_scroll_runtime_get_status(struct roba_scroll_runtime_status *out) {
+    (void)out;
+    return -ENOTSUP;
+}
+
+int roba_scroll_runtime_get_field(uint8_t field_id,
+                                  struct roba_scroll_field_info *out) {
+    (void)field_id;
+    (void)out;
+    return -ENOTSUP;
+}
+
+int roba_scroll_runtime_set_fields(const struct roba_scroll_field_kv *pairs,
+                                   size_t count) {
+    (void)pairs;
+    (void)count;
+    return -ENOTSUP;
+}
+
+int roba_scroll_runtime_save(void) { return -ENOTSUP; }
+int roba_scroll_runtime_revert(void) { return -ENOTSUP; }
+int roba_scroll_runtime_reset(void) { return -ENOTSUP; }
+
+#endif /* CONFIG_ROBA_SCROLL_RUNTIME */

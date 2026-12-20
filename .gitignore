@@ -1,3 +1,9 @@
 tests/test_math
 tests/test_axis_lock
+tests/test_processor_off
+tests/test_processor_on
+tests/test_runtime_s0_c0
+tests/test_runtime_s0_c1
+tests/test_runtime_s1_c0
+tests/test_runtime_s1_c1
 tests/core

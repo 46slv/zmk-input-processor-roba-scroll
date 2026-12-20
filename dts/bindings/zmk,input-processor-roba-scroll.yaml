@@ -91,7 +91,7 @@ properties:
   decel-samples:
     type: int
     default: 3
-    description: "Sub-peak samples required to confirm deceleration."
+    description: "Sub-peak samples required to confirm deceleration; 0 disables in-event deceleration (release-only coast arming)."
   decel-ratio:
     type: int
     default: 850
@@ -136,7 +136,7 @@ properties:
   friction:
     type: int
     default: 35
-    description: "Additive deceleration in permille of a scroll unit per tick."
+    description: "Additive Coulomb deceleration per tick, applied to the tracked fixed-point input velocity (before scale/scale-div) as floor(friction * 256 / 1000). Kept in these units for compatibility with existing hardware-tuned presets."
   stop:
     type: int
     default: 7

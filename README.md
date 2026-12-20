@@ -103,6 +103,12 @@ scroller {
 second scroll scaler after this processor. Keep pointer acceleration out of
 the scroll chain unless its effect on flick detection is intentional.
 
+`friction` is subtracted from the tracked fixed-point input velocity (before
+`scale`/`scale-div`) using `floor(friction * 256 / 1000)`. It is intentionally
+kept in these units so existing hardware-tuned presets keep their behavior;
+the binding documents the effective conversion rather than treating `friction`
+as a per-output-unit permille.
+
 `active-low-speed-threshold` and `active-low-speed-boost` affect only active
 events below the threshold. The boost is strongest at the smallest nonzero
 delta and tapers linearly to zero, leaving velocity tracking, inertia arming,
@@ -115,6 +121,17 @@ quantization below the threshold: the early unit is retained as negative
 remainder and repaid by later same-direction input. Reversing direction clears
 only the old axis remainder, so a slow reversal does not pause while cancelling
 fractional movement from the previous direction. It defaults to zero.
+
+`decel-samples` controls in-event deceleration arming (default `3`). Set it to
+`0` to disable in-event arming: coast then starts only from release/stop
+detection, so continuing slow input never launches inertia while the ball is
+still being moved.
+
+When `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING` is enabled, direct-HID coast reports
+are normalized with the same HID Resolution Multiplier factor as the input
+listener's active path (`roba_resolution_scale`). Pair this with a ZMK listener
+that emits the scaled value using the physical multiplier `P = L + 1`; the
+default `wheel = 15` (`P = 16`) is the identity and leaves output unchanged.
 
 The example above is the current roBa low-speed trial preset. Sensor CPI,
 polling rate, host smooth-scrolling support, and desired feel can require
@@ -144,6 +161,36 @@ the vertical center toward negative X (left), so `30` shifts it left by 30
 degrees. This rotates classification boundaries only; output remains on the
 selected HID wheel axis and keeps the existing per-axis scale.
 
+## Runtime Configuration
+
+`include/zmk/roba_scroll_runtime.h` exposes the live tuning API used by a
+transport module (for example a Raw HID command handler):
+
+- `roba_scroll_runtime_get_status()` / `roba_scroll_runtime_get_field()`
+  report ABI version 1, 26 fixed field ids (`ROBA_SCROLL_FIELD_SCALE` = 1
+  through `ROBA_SCROLL_FIELD_SNAP_IDLE_MS` = 26), min/max bounds, current
+  RAM values, DT defaults, and the persisted baseline.
+- `roba_scroll_runtime_set_fields()` validates the whole batch first, applies
+  atomically to RAM only, recomputes derived fixed-point fields, and resets
+  the active gesture/coast/remainder/axis-lock state.  Any invalid id or
+  out-of-range value returns `-EINVAL` with no change.
+- `roba_scroll_runtime_save()` writes the fixed 108-byte little-endian blob
+  `[version=1][field_count=26][reserved=0][int32 values...]` to
+  `settings_save_one("roba/scroll", ...)`; if the current configuration
+  equals the DT defaults it calls `settings_delete("roba/scroll")` instead.
+  Without `CONFIG_SETTINGS` it returns `-ENOTSUP`.
+- `roba_scroll_runtime_revert()` restores the saved baseline (or DT defaults)
+  in RAM; `roba_scroll_runtime_reset()` deletes the stored key and restores
+  DT defaults.
+- On boot, `roba_scroll_settings_set()` validates size, version, reserved
+  bytes, and every field range.  Invalid blobs are warned about and ignored,
+  leaving DT defaults active.
+
+`CONFIG_ROBA_SCROLL_RUNTIME` defaults to `y` and can be disabled to compile
+only `-ENOTSUP` API stubs.  The runtime API targets the first status-okay
+`zmk,input-processor-roba-scroll` DT instance and serialises against the
+input/tick/stop work handlers with a per-instance `k_mutex`.
+
 ## Tests
 
 The host tests require a C11 compiler and Make:
@@ -153,8 +200,21 @@ make -C tests clean test
 make -C tests clean
 ```
 
-The suite contains 162 fixed-point inertia/scaling checks plus axis-lock tests
-for retained input, immediate selection, switching, idle reset, and free mode.
+The suite contains 232 fixed-point math checks, axis-lock state-machine tests
+for retained input, immediate selection, switching, idle reset, free mode,
+zero-axis keepalive, saturation, and extreme vectors, plus processor
+integration tests built with both `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING=0`
+and `=1` (597 and 632 checks). The integration tests cover release-only coast
+arming, HID sync preservation, gesture/stale timeout at uptime zero, extreme
+and saturated input, opposite-direction output symmetry, and smooth remainder
+reset on idle, direction reversal, layer off, and endpoint change.
+
+Runtime API tests (`tests/test_runtime.c`) run across all four combinations
+of `CONFIG_ZMK_POINTING_SMOOTH_SCROLLING=0/1` and `CONFIG_SETTINGS=0/1`,
+checking field metadata, batch atomicity, derived fixed-point recomputation,
+state reset on apply, Magic Trackpad fit profiles B/C/E switching in the
+processor, and the save/load/revert/reset lifecycle including corrupted-blob
+fallback. CI also reruns the full suite under ASan/UBSan.
 
 ## Hardware Status
 
